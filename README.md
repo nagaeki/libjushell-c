@@ -1,0 +1,87 @@
+# libjushell-c
+
+`libjushell-c` is a reusable C99 library for applications that expose
+hierarchical configuration through a command shell. Consumers describe their
+configuration with a typed schema; the library provides a generic
+configuration tree and, as the project develops, the durable editing,
+revision, commit, and recovery workflow around it.
+
+## Project status
+
+This is an early-stage implementation. The result, schema, and tree components
+are available under `<jushell/...>`. The broader design described in
+[`SPEC.md`](SPEC.md) also covers state storage, revision history, commits,
+rendering, and the interactive shell, but those components are not implemented
+yet.
+
+## Current capabilities
+
+- Versioned C descriptor schemas for objects, maps, named ordered lists, and
+  leaves.
+- String, signed and unsigned integer, double, boolean, and enum leaf types.
+- Schema validation, including node shape, required list identities, and enum
+  values.
+- Consumer callbacks for validating leaf changes and map keys.
+- Opaque paths, typed values, and configuration trees.
+- Transactional in-memory edits: failed mutations leave the tree unchanged.
+- Structured results with status codes, messages, paths, and warnings.
+
+The public umbrella header is `<jushell/jushell.h>`. Its current component
+headers are:
+
+| Header | Responsibility |
+| --- | --- |
+| `<jushell/result.h>` | Statuses, messages, paths, and warnings |
+| `<jushell/schema.h>` | Schema descriptors and validation |
+| `<jushell/tree.h>` | Paths, values, and configuration trees |
+
+See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
+object, map, list, enum, and validator schema.
+
+## Requirements
+
+- A C99 compiler
+- CMake 3.16 or newer
+
+## Build and test
+
+```sh
+cmake -S . -B build
+cmake --build build
+cd build && ctest --output-on-failure
+```
+
+The build directory is ignored by Git. Use a separate directory such as
+`build-asan` or `build-strict` when testing another configuration.
+
+## Use in a CMake project
+
+The repository currently supports source-directory use:
+
+```cmake
+add_subdirectory(path/to/libjushell-c)
+target_link_libraries(your_app PRIVATE jushell::jushell)
+```
+
+Then include the public API:
+
+```c
+#include <jushell/jushell.h>
+```
+
+The normal library build defines the implementations in
+[`src/jushell_impl.c`](src/jushell_impl.c). Header-only use is also supported by
+defining `JUSHELL_IMPLEMENTATION` in exactly one translation unit before
+including the umbrella header.
+
+## Repository guide
+
+- [`SPEC.md`](SPEC.md) defines the intended architecture and public contract.
+- [`GLOSSARY.md`](GLOSSARY.md) defines project terminology.
+- [`docs/adr/`](docs/adr/) records architectural decisions.
+- [`AGENTS.md`](AGENTS.md) contains repository guidance for coding agents.
+- [`include/jushell/`](include/jushell/) contains the public API.
+- [`tests/`](tests/) contains the CTest test programs.
+
+Use the repository's GitHub issue tracker for bugs, feature proposals, and
+implementation specifications.
