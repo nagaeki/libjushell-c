@@ -139,13 +139,20 @@ jushell_schema_validate_node(
     switch (node->kind) {
     case JUSHELL_NODE_OBJECT:
         if (node->dynamic_child != NULL || node->list_item != NULL ||
-            node->identity_leaf != NULL) {
+            node->identity_leaf != NULL ||
+            node->enum_values != NULL || node->enum_count != 0) {
             *reason = "object schema contains non-object fields";
             return false;
         }
-        if (node->child_count != 0 && node->children == NULL) {
-            *reason = "object schema children are null";
+        if ((node->child_count == 0) != (node->children == NULL)) {
+            *reason = "object schema child fields are inconsistent";
             return false;
+        }
+        for (size_t i = 0; i < node->child_count; ++i) {
+            if (!jushell_schema_validate_node(
+                    &node->children[i], false, reason)) {
+                return false;
+            }
         }
         for (size_t i = 0; i < node->child_count; ++i) {
             for (size_t j = i + 1; j < node->child_count; ++j) {
@@ -155,17 +162,14 @@ jushell_schema_validate_node(
                     return false;
                 }
             }
-            if (!jushell_schema_validate_node(
-                    &node->children[i], false, reason)) {
-                return false;
-            }
         }
         return true;
 
     case JUSHELL_NODE_MAP:
         if (node->dynamic_child == NULL || node->child_count != 0 ||
             node->children != NULL || node->list_item != NULL ||
-            node->identity_leaf != NULL) {
+            node->identity_leaf != NULL ||
+            node->enum_values != NULL || node->enum_count != 0) {
             *reason = "map schema shape is invalid";
             return false;
         }
@@ -177,7 +181,8 @@ jushell_schema_validate_node(
         if (node->list_item == NULL || node->child_count != 0 ||
             node->children != NULL || node->dynamic_child != NULL ||
             node->identity_leaf == NULL ||
-            node->identity_leaf[0] == '\0') {
+            node->identity_leaf[0] == '\0' ||
+            node->enum_values != NULL || node->enum_count != 0) {
             *reason = "list schema shape is invalid";
             return false;
         }

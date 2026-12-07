@@ -656,6 +656,69 @@ static const jushell_node_desc duplicate_enum_root = {
     NULL,
 };
 
+static const jushell_node_desc null_name_children[] = {
+    timeout_schema,
+    {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_node_desc),
+        NULL,
+        JUSHELL_NODE_LEAF,
+        false,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        NULL,
+        JUSHELL_LEAF_STRING,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+    },
+};
+
+static const jushell_node_desc null_name_root = {
+    JUSHELL_ABI_VERSION,
+    sizeof(jushell_node_desc),
+    "root",
+    JUSHELL_NODE_OBJECT,
+    false,
+    null_name_children,
+    sizeof(null_name_children) / sizeof(null_name_children[0]),
+    NULL,
+    NULL,
+    NULL,
+    0,
+    NULL,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
+static const jushell_node_desc unused_children_root = {
+    JUSHELL_ABI_VERSION,
+    sizeof(jushell_node_desc),
+    "root",
+    JUSHELL_NODE_OBJECT,
+    false,
+    &timeout_schema,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    0,
+    NULL,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
 static void
 expect_invalid_schema(const jushell_node_desc *schema)
 {
@@ -680,6 +743,8 @@ test_schema_validation(void)
     expect_invalid_schema(&invalid_list_root);
     expect_invalid_schema(&invalid_leaf_root);
     expect_invalid_schema(&duplicate_enum_root);
+    expect_invalid_schema(&null_name_root);
+    expect_invalid_schema(&unused_children_root);
     expect_invalid_schema(NULL);
 }
 
