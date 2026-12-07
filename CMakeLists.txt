@@ -1,0 +1,31 @@
+cmake_minimum_required(VERSION 3.16)
+
+project(libjushell-c VERSION 0.1.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 99)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+add_library(jushell src/jushell_impl.c)
+add_library(jushell::jushell ALIAS jushell)
+
+target_include_directories(
+    jushell
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+enable_testing()
+
+add_executable(
+    jushell_tests
+    tests/test_schema_tree.c
+)
+target_link_libraries(jushell_tests PRIVATE jushell::jushell)
+
+add_test(NAME jushell_tests COMMAND jushell_tests)
+
+add_executable(jushell_umbrella_compile tests/umbrella_compile.c)
+target_link_libraries(jushell_umbrella_compile PRIVATE jushell::jushell)
+add_test(NAME jushell_umbrella_compile COMMAND jushell_umbrella_compile)
