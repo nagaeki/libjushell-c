@@ -109,15 +109,30 @@ jushell_schema_enum_value_valid(const jushell_node_desc *node)
     return true;
 }
 
+typedef struct jushell_schema_validation_frame {
+    const jushell_node_desc *node;
+    const struct jushell_schema_validation_frame *parent;
+} jushell_schema_validation_frame;
+
 static bool
 jushell_schema_validate_node(
     const jushell_node_desc *node,
     bool root,
+    const jushell_schema_validation_frame *parent,
     const char **reason)
 {
+    const jushell_schema_validation_frame frame = {node, parent};
     if (node == NULL) {
         *reason = "schema node is null";
         return false;
+    }
+    for (const jushell_schema_validation_frame *ancestor = parent;
+         ancestor != NULL;
+         ancestor = ancestor->parent) {
+        if (ancestor->node == node) {
+            *reason = "schema node graph is cyclic";
+            return false;
+        }
     }
     if (node->abi_version != JUSHELL_ABI_VERSION) {
         *reason = "schema node ABI version is unsupported";
@@ -150,7 +165,7 @@ jushell_schema_validate_node(
         }
         for (size_t i = 0; i < node->child_count; ++i) {
             if (!jushell_schema_validate_node(
-                    &node->children[i], false, reason)) {
+                    &node->children[i], false, &frame, reason)) {
                 return false;
             }
         }
@@ -174,7 +189,7 @@ jushell_schema_validate_node(
             return false;
         }
         return jushell_schema_validate_node(
-            node->dynamic_child, false, reason);
+            node->dynamic_child, false, &frame, reason);
 
     case JUSHELL_NODE_LIST: {
         const jushell_node_desc *identity;
@@ -186,7 +201,8 @@ jushell_schema_validate_node(
             *reason = "list schema shape is invalid";
             return false;
         }
-        if (!jushell_schema_validate_node(node->list_item, false, reason)) {
+        if (!jushell_schema_validate_node(
+                node->list_item, false, &frame, reason)) {
             return false;
         }
         if (node->list_item->kind != JUSHELL_NODE_OBJECT) {
@@ -209,6 +225,8 @@ jushell_schema_validate_node(
         if (node->child_count != 0 || node->children != NULL ||
             node->dynamic_child != NULL || node->list_item != NULL ||
             node->identity_leaf != NULL ||
+            node->map_key_validator != NULL ||
+            node->map_key_validator_context != NULL ||
             !jushell_schema_leaf_type_valid(node->leaf_type)) {
             *reason = "leaf schema shape is invalid";
             return false;
@@ -235,7 +253,7 @@ jushell_schema_validate(const jushell_node_desc *schema)
 {
     const char *reason = NULL;
     jushell_result *result;
-    if (jushell_schema_validate_node(schema, true, &reason)) {
+    if (jushell_schema_validate_node(schema, true, NULL, &reason)) {
         return jushell_result_new(JUSHELL_STATUS_OK, "schema is valid");
     }
     result = jushell_result_new(JUSHELL_STATUS_INVALID_VALUE, reason);

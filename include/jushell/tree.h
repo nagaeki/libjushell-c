@@ -30,23 +30,34 @@ jushell_path_segment(const jushell_path *path, size_t index);
 JUSHELL_PUBLIC void
 jushell_path_destroy(jushell_path *path);
 
+/*
+ * Value constructors are fallible. The optional result out-parameter is set
+ * to NULL on success or to a structured diagnostic on failure. Returned
+ * values are owned by the caller.
+ */
 JUSHELL_PUBLIC jushell_value *
-jushell_value_string(const char *value, size_t length);
+jushell_value_string(
+    const char *value,
+    size_t length,
+    jushell_result **result);
 
 JUSHELL_PUBLIC jushell_value *
-jushell_value_int64(int64_t value);
+jushell_value_int64(int64_t value, jushell_result **result);
 
 JUSHELL_PUBLIC jushell_value *
-jushell_value_uint64(uint64_t value);
+jushell_value_uint64(uint64_t value, jushell_result **result);
 
 JUSHELL_PUBLIC jushell_value *
-jushell_value_double(double value);
+jushell_value_double(double value, jushell_result **result);
 
 JUSHELL_PUBLIC jushell_value *
-jushell_value_bool(bool value);
+jushell_value_bool(bool value, jushell_result **result);
 
 JUSHELL_PUBLIC jushell_value *
-jushell_value_enum(const char *value, size_t length);
+jushell_value_enum(
+    const char *value,
+    size_t length,
+    jushell_result **result);
 
 JUSHELL_PUBLIC jushell_leaf_type
 jushell_value_type(const jushell_value *value);
@@ -367,88 +378,143 @@ jushell_value_new(jushell_leaf_type type)
     return value;
 }
 
-jushell_value *
-jushell_value_string(const char *value, size_t length)
+static jushell_value *
+jushell_value_error(
+    jushell_result **result,
+    jushell_status status,
+    const char *message)
 {
-    jushell_value *result;
+    if (result != NULL) {
+        *result = jushell_result_new(status, message);
+    }
+    return NULL;
+}
+
+jushell_value *
+jushell_value_string(
+    const char *value,
+    size_t length,
+    jushell_result **result)
+{
+    jushell_value *constructed;
+    if (result != NULL) {
+        *result = NULL;
+    }
     if (value == NULL && length != 0) {
-        return NULL;
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INVALID_VALUE, "string value is null");
     }
-    result = jushell_value_new(JUSHELL_LEAF_STRING);
-    if (result == NULL) {
-        return NULL;
+    constructed = jushell_value_new(JUSHELL_LEAF_STRING);
+    if (constructed == NULL) {
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
     }
-    result->text = jushell_string_copy(value == NULL ? "" : value, length);
-    if (result->text == NULL) {
-        free(result);
-        return NULL;
+    constructed->text =
+        jushell_string_copy(value == NULL ? "" : value, length);
+    if (constructed->text == NULL) {
+        free(constructed);
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
     }
-    result->length = length;
-    return result;
+    constructed->length = length;
+    return constructed;
 }
 
 jushell_value *
-jushell_value_int64(int64_t value)
+jushell_value_int64(int64_t value, jushell_result **result)
 {
-    jushell_value *result = jushell_value_new(JUSHELL_LEAF_INT64);
+    jushell_value *constructed;
     if (result != NULL) {
-        result->data.int64_value = value;
+        *result = NULL;
     }
-    return result;
+    constructed = jushell_value_new(JUSHELL_LEAF_INT64);
+    if (constructed == NULL) {
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    constructed->data.int64_value = value;
+    return constructed;
 }
 
 jushell_value *
-jushell_value_uint64(uint64_t value)
+jushell_value_uint64(uint64_t value, jushell_result **result)
 {
-    jushell_value *result = jushell_value_new(JUSHELL_LEAF_UINT64);
+    jushell_value *constructed;
     if (result != NULL) {
-        result->data.uint64_value = value;
+        *result = NULL;
     }
-    return result;
+    constructed = jushell_value_new(JUSHELL_LEAF_UINT64);
+    if (constructed == NULL) {
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    constructed->data.uint64_value = value;
+    return constructed;
 }
 
 jushell_value *
-jushell_value_double(double value)
+jushell_value_double(double value, jushell_result **result)
 {
-    jushell_value *result;
+    jushell_value *constructed;
+    if (result != NULL) {
+        *result = NULL;
+    }
     if (!isfinite(value)) {
-        return NULL;
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INVALID_VALUE, "double value is not finite");
     }
-    result = jushell_value_new(JUSHELL_LEAF_DOUBLE);
-    if (result != NULL) {
-        result->data.double_value = value;
+    constructed = jushell_value_new(JUSHELL_LEAF_DOUBLE);
+    if (constructed == NULL) {
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
     }
-    return result;
+    constructed->data.double_value = value;
+    return constructed;
 }
 
 jushell_value *
-jushell_value_bool(bool value)
+jushell_value_bool(bool value, jushell_result **result)
 {
-    jushell_value *result = jushell_value_new(JUSHELL_LEAF_BOOL);
+    jushell_value *constructed;
     if (result != NULL) {
-        result->data.bool_value = value;
+        *result = NULL;
     }
-    return result;
+    constructed = jushell_value_new(JUSHELL_LEAF_BOOL);
+    if (constructed == NULL) {
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    constructed->data.bool_value = value;
+    return constructed;
 }
 
 jushell_value *
-jushell_value_enum(const char *value, size_t length)
+jushell_value_enum(
+    const char *value,
+    size_t length,
+    jushell_result **result)
 {
-    jushell_value *result;
+    jushell_value *constructed;
+    if (result != NULL) {
+        *result = NULL;
+    }
     if (value == NULL || length == 0) {
-        return NULL;
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INVALID_VALUE, "enum value is empty");
     }
-    result = jushell_value_new(JUSHELL_LEAF_ENUM);
-    if (result == NULL) {
-        return NULL;
+    constructed = jushell_value_new(JUSHELL_LEAF_ENUM);
+    if (constructed == NULL) {
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
     }
-    result->text = jushell_string_copy(value, length);
-    if (result->text == NULL) {
-        free(result);
-        return NULL;
+    constructed->text = jushell_string_copy(value, length);
+    if (constructed->text == NULL) {
+        free(constructed);
+        return jushell_value_error(
+            result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
     }
-    result->length = length;
-    return result;
+    constructed->length = length;
+    return constructed;
 }
 
 jushell_leaf_type
@@ -523,17 +589,17 @@ jushell_value_copy(const jushell_value *value)
     }
     switch (value->type) {
     case JUSHELL_LEAF_STRING:
-        return jushell_value_string(value->text, value->length);
+        return jushell_value_string(value->text, value->length, NULL);
     case JUSHELL_LEAF_ENUM:
-        return jushell_value_enum(value->text, value->length);
+        return jushell_value_enum(value->text, value->length, NULL);
     case JUSHELL_LEAF_INT64:
-        return jushell_value_int64(value->data.int64_value);
+        return jushell_value_int64(value->data.int64_value, NULL);
     case JUSHELL_LEAF_UINT64:
-        return jushell_value_uint64(value->data.uint64_value);
+        return jushell_value_uint64(value->data.uint64_value, NULL);
     case JUSHELL_LEAF_DOUBLE:
-        return jushell_value_double(value->data.double_value);
+        return jushell_value_double(value->data.double_value, NULL);
     case JUSHELL_LEAF_BOOL:
-        return jushell_value_bool(value->data.bool_value);
+        return jushell_value_bool(value->data.bool_value, NULL);
     default:
         return NULL;
     }
@@ -686,6 +752,66 @@ jushell_tree_find_list_item(
     return NULL;
 }
 
+static bool
+jushell_tree_result_append_warnings(
+    jushell_result *destination,
+    const jushell_result *source)
+{
+    for (size_t i = 0; i < jushell_result_warning_count(source); ++i) {
+        if (!jushell_result_add_warning(
+                destination, jushell_result_warning(source, i))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool
+jushell_tree_result_accumulate(
+    jushell_result **warnings,
+    jushell_result *candidate)
+{
+    if (candidate == NULL || jushell_result_warning_count(candidate) == 0) {
+        jushell_result_destroy(candidate);
+        return true;
+    }
+    if (*warnings == NULL) {
+        *warnings = candidate;
+        return true;
+    }
+    if (!jushell_tree_result_append_warnings(*warnings, candidate)) {
+        jushell_result_destroy(candidate);
+        jushell_result_destroy(*warnings);
+        *warnings = NULL;
+        return false;
+    }
+    jushell_result_destroy(candidate);
+    return true;
+}
+
+static jushell_result *
+jushell_tree_result_with_warnings(
+    jushell_result *result,
+    jushell_result *warnings)
+{
+    if (result == NULL) {
+        jushell_result_destroy(warnings);
+        return jushell_result_new(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    if (warnings == NULL) {
+        return result;
+    }
+    if (!jushell_tree_result_append_warnings(result, warnings)) {
+        jushell_result_destroy(result);
+        jushell_result_destroy(warnings);
+        return jushell_result_new(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    jushell_result_destroy(warnings);
+    return result;
+}
+
 static jushell_result *
 jushell_tree_walk(
     jushell_tree_node **current,
@@ -693,6 +819,7 @@ jushell_tree_walk(
     bool create,
     const char **error)
 {
+    jushell_result *warnings = NULL;
     for (size_t i = 0; i < path->segment_count; ++i) {
         const char *segment = path->segments[i];
         jushell_node_kind kind;
@@ -708,21 +835,27 @@ jushell_tree_walk(
             jushell_tree_node *child;
             if (child_schema == NULL) {
                 *error = "path does not match an object child";
-                return jushell_result_new(
-                    JUSHELL_STATUS_INVALID_PATH, *error);
+                return jushell_tree_result_with_warnings(
+                    jushell_result_new(
+                        JUSHELL_STATUS_INVALID_PATH, *error),
+                    warnings);
             }
             child = jushell_tree_find_child(*current, segment);
             if (child == NULL) {
                 if (!create) {
                     *error = "object child does not exist";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INVALID_PATH, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INVALID_PATH, *error),
+                        warnings);
                 }
                 child = jushell_tree_node_new(child_schema, segment, false);
                 if (child == NULL) {
                     *error = "out of memory";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INTERNAL_ERROR, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, *error),
+                        warnings);
                 }
                 jushell_tree_attach_child(*current, child);
             }
@@ -734,15 +867,19 @@ jushell_tree_walk(
                 jushell_status callback_status;
                 if (!create) {
                     *error = "map key does not exist";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INVALID_PATH, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INVALID_PATH, *error),
+                        warnings);
                 }
                 callback_result =
                     jushell_result_new(JUSHELL_STATUS_OK, NULL);
                 if (callback_result == NULL) {
                     *error = "out of memory";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INTERNAL_ERROR, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, *error),
+                        warnings);
                 }
                 callback_status = JUSHELL_STATUS_OK;
                 if ((*current)->schema->map_key_validator != NULL) {
@@ -761,15 +898,22 @@ jushell_tree_walk(
                             callback_status,
                             "map key was rejected");
                     }
-                    return callback_result;
+                    return jushell_tree_result_with_warnings(
+                        callback_result, warnings);
                 }
-                jushell_result_destroy(callback_result);
+                if (!jushell_tree_result_accumulate(
+                        &warnings, callback_result)) {
+                    return jushell_result_new(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
                 child = jushell_tree_node_new(
                     (*current)->schema->dynamic_child, segment, false);
                 if (child == NULL) {
                     *error = "out of memory";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INTERNAL_ERROR, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, *error),
+                        warnings);
                 }
                 jushell_tree_attach_child(*current, child);
             }
@@ -785,8 +929,10 @@ jushell_tree_walk(
                         (*current)->schema->identity_leaf);
                 if (!create) {
                     *error = "named-list identity does not exist";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INVALID_PATH, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INVALID_PATH, *error),
+                        warnings);
                 }
                 child = jushell_tree_node_new(
                     (*current)->schema->list_item,
@@ -794,8 +940,10 @@ jushell_tree_walk(
                     true);
                 if (child == NULL) {
                     *error = "out of memory";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INTERNAL_ERROR, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, *error),
+                        warnings);
                 }
                 identity_node = jushell_tree_node_new(
                     identity_schema,
@@ -804,8 +952,10 @@ jushell_tree_walk(
                 if (identity_node == NULL) {
                     jushell_tree_node_destroy(child);
                     *error = "out of memory";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INTERNAL_ERROR, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, *error),
+                        warnings);
                 }
                 identity_node->identity_leaf = true;
                 if (identity_schema->leaf_type == JUSHELL_LEAF_ENUM) {
@@ -821,21 +971,25 @@ jushell_tree_walk(
                         jushell_tree_node_destroy(identity_node);
                         jushell_tree_node_destroy(child);
                         *error = "named-list identity is not a valid enum";
-                        return jushell_result_new(
-                            JUSHELL_STATUS_INVALID_VALUE, *error);
+                        return jushell_tree_result_with_warnings(
+                            jushell_result_new(
+                                JUSHELL_STATUS_INVALID_VALUE, *error),
+                            warnings);
                     }
                     identity_node->value =
-                        jushell_value_enum(segment, strlen(segment));
+                        jushell_value_enum(segment, strlen(segment), NULL);
                 } else {
                     identity_node->value =
-                        jushell_value_string(segment, strlen(segment));
+                        jushell_value_string(segment, strlen(segment), NULL);
                 }
                 if (identity_node->value == NULL) {
                     jushell_tree_node_destroy(identity_node);
                     jushell_tree_node_destroy(child);
                     *error = "out of memory";
-                    return jushell_result_new(
-                        JUSHELL_STATUS_INTERNAL_ERROR, *error);
+                    return jushell_tree_result_with_warnings(
+                        jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, *error),
+                        warnings);
                 }
                 jushell_tree_attach_child(child, identity_node);
                 jushell_tree_attach_child(*current, child);
@@ -843,11 +997,14 @@ jushell_tree_walk(
             *current = child;
         } else {
             *error = "path traverses through a leaf";
-            return jushell_result_new(
-                JUSHELL_STATUS_INVALID_PATH, *error);
+            return jushell_tree_result_with_warnings(
+                jushell_result_new(JUSHELL_STATUS_INVALID_PATH, *error),
+                warnings);
         }
     }
-    return jushell_result_new(JUSHELL_STATUS_OK, "path resolved");
+    return jushell_tree_result_with_warnings(
+        jushell_result_new(JUSHELL_STATUS_OK, "path resolved"),
+        warnings);
 }
 
 jushell_tree *
@@ -937,6 +1094,11 @@ jushell_tree_mutation_error(
                            jushell_result_message(source));
     if (result != NULL) {
         (void)jushell_result_set_path(result, jushell_path_text(path));
+        if (!jushell_tree_result_append_warnings(result, source)) {
+            jushell_result_destroy(result);
+            return jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
     }
     return result;
 }
@@ -976,6 +1138,7 @@ jushell_tree_set(
     jushell_result *validation = NULL;
     const char *error = NULL;
     jushell_result *walk_result;
+    jushell_result *walk_warnings = NULL;
     jushell_result *result;
     if (tree == NULL || path == NULL || value == NULL) {
         return jushell_result_new(
@@ -995,11 +1158,16 @@ jushell_tree_set(
         jushell_tree_destroy(working);
         return result;
     }
+    if (jushell_result_warning_count(walk_result) != 0) {
+        walk_warnings = walk_result;
+        walk_result = NULL;
+    }
     jushell_result_destroy(walk_result);
     if (node->schema->kind != JUSHELL_NODE_LEAF) {
         jushell_tree_destroy(working);
         result = jushell_result_new(
             JUSHELL_STATUS_INVALID_PATH, "set path does not name a leaf");
+        result = jushell_tree_result_with_warnings(result, walk_warnings);
         (void)jushell_result_set_path(result, jushell_path_text(path));
         return result;
     }
@@ -1008,6 +1176,7 @@ jushell_tree_set(
         result = jushell_result_new(
             JUSHELL_STATUS_INVALID_VALUE,
             "value does not match the leaf type");
+        result = jushell_tree_result_with_warnings(result, walk_warnings);
         (void)jushell_result_set_path(result, jushell_path_text(path));
         return result;
     }
@@ -1025,6 +1194,8 @@ jushell_tree_set(
             result = jushell_result_new(
                 JUSHELL_STATUS_INVALID_VALUE,
                 "named-list identity cannot be changed");
+            result =
+                jushell_tree_result_with_warnings(result, walk_warnings);
             (void)jushell_result_set_path(
                 result, jushell_path_text(path));
             return result;
@@ -1035,9 +1206,12 @@ jushell_tree_set(
         jushell_status validation_status;
         validation = jushell_result_new(JUSHELL_STATUS_OK, NULL);
         if (validation == NULL) {
-            jushell_tree_destroy(working);
-            return jushell_result_new(
+            result = jushell_result_new(
                 JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+            result =
+                jushell_tree_result_with_warnings(result, walk_warnings);
+            jushell_tree_destroy(working);
+            return result;
         }
         validation_status = node->schema->validator(
             node->schema->validator_context,
@@ -1052,6 +1226,8 @@ jushell_tree_set(
                     validation_status,
                     "node validation failed");
             }
+            validation =
+                jushell_tree_result_with_warnings(validation, walk_warnings);
             (void)jushell_result_set_path(
                 validation, jushell_path_text(path));
             jushell_tree_destroy(working);
@@ -1060,10 +1236,18 @@ jushell_tree_set(
     }
     replacement = jushell_value_copy(value);
     if (replacement == NULL) {
-        jushell_result_destroy(validation);
+        result = validation != NULL
+                     ? validation
+                     : jushell_result_new(
+                           JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        if (validation != NULL) {
+            jushell_result_fail(
+                result, JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        result =
+            jushell_tree_result_with_warnings(result, walk_warnings);
         jushell_tree_destroy(working);
-        return jushell_result_new(
-            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        return result;
     }
     node->value = replacement;
     jushell_value_destroy(previous);
@@ -1072,10 +1256,18 @@ jushell_tree_set(
     working->root = NULL;
     jushell_tree_destroy(working);
     if (validation != NULL) {
-        result = validation;
+        result =
+            jushell_tree_result_with_warnings(validation, walk_warnings);
+    } else if (walk_warnings != NULL) {
+        result = walk_warnings;
     } else {
         result = jushell_result_new(JUSHELL_STATUS_OK, "value set");
     }
+    if (result == NULL) {
+        return jushell_result_new(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    jushell_result_fail(result, JUSHELL_STATUS_OK, "value set");
     (void)jushell_result_set_path(result, jushell_path_text(path));
     return result;
 }

@@ -2,6 +2,8 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static int failures;
 
@@ -234,6 +236,9 @@ reject_bad_map_key(
             result, JUSHELL_STATUS_INVALID_VALUE, "map key rejected");
         return JUSHELL_STATUS_INVALID_VALUE;
     }
+    if (key_length == 4 && memcmp(key, "warn", 4) == 0) {
+        CHECK(jushell_result_add_warning(result, "map key warning"));
+    }
     return JUSHELL_STATUS_OK;
 }
 
@@ -407,7 +412,7 @@ set_uint64(jushell_tree *tree, const char *text, uint64_t number)
 {
     jushell_result *result = NULL;
     jushell_path *target = path(text, &result);
-    jushell_value *value = jushell_value_uint64(number);
+    jushell_value *value = jushell_value_uint64(number, NULL);
     CHECK(target != NULL);
     CHECK(value != NULL);
     jushell_result_destroy(result);
@@ -719,6 +724,91 @@ static const jushell_node_desc unused_children_root = {
     NULL,
 };
 
+static const jushell_node_desc cyclic_map = {
+    JUSHELL_ABI_VERSION,
+    sizeof(jushell_node_desc),
+    "entry",
+    JUSHELL_NODE_MAP,
+    false,
+    NULL,
+    0,
+    &cyclic_map,
+    NULL,
+    NULL,
+    0,
+    NULL,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
+static const jushell_node_desc cyclic_children[] = {cyclic_map};
+
+static const jushell_node_desc cyclic_root = {
+    JUSHELL_ABI_VERSION,
+    sizeof(jushell_node_desc),
+    "root",
+    JUSHELL_NODE_OBJECT,
+    false,
+    cyclic_children,
+    sizeof(cyclic_children) / sizeof(cyclic_children[0]),
+    NULL,
+    NULL,
+    NULL,
+    0,
+    NULL,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
+static const jushell_node_desc unused_leaf_fields_children[] = {
+    {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_node_desc),
+        "value",
+        JUSHELL_NODE_LEAF,
+        false,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        NULL,
+        JUSHELL_LEAF_STRING,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        reject_bad_map_key,
+        (void *)1,
+    },
+};
+
+static const jushell_node_desc unused_leaf_fields_root = {
+    JUSHELL_ABI_VERSION,
+    sizeof(jushell_node_desc),
+    "root",
+    JUSHELL_NODE_OBJECT,
+    false,
+    unused_leaf_fields_children,
+    sizeof(unused_leaf_fields_children) /
+        sizeof(unused_leaf_fields_children[0]),
+    NULL,
+    NULL,
+    NULL,
+    0,
+    NULL,
+    0,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+};
+
 static void
 expect_invalid_schema(const jushell_node_desc *schema)
 {
@@ -727,6 +817,34 @@ expect_invalid_schema(const jushell_node_desc *schema)
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
     CHECK(jushell_result_message(result) != NULL);
     jushell_result_destroy(result);
+}
+
+static void
+expect_cyclic_schema_rejected_without_crashing(void)
+{
+    pid_t child = fork();
+    int child_status = 0;
+
+    CHECK(child >= 0);
+    if (child == 0) {
+        jushell_result *result = jushell_schema_validate(&cyclic_root);
+        int exit_code =
+            result != NULL &&
+                    jushell_result_status(result) ==
+                        JUSHELL_STATUS_INVALID_VALUE &&
+                    jushell_result_message(result) != NULL
+                ? 0
+                : 1;
+        jushell_result_destroy(result);
+        _exit(exit_code);
+    }
+    if (child > 0) {
+        CHECK(waitpid(child, &child_status, 0) == child);
+        CHECK(WIFEXITED(child_status));
+        if (WIFEXITED(child_status)) {
+            CHECK(WEXITSTATUS(child_status) == 0);
+        }
+    }
 }
 
 static void
@@ -745,6 +863,8 @@ test_schema_validation(void)
     expect_invalid_schema(&duplicate_enum_root);
     expect_invalid_schema(&null_name_root);
     expect_invalid_schema(&unused_children_root);
+    expect_invalid_schema(&unused_leaf_fields_root);
+    expect_cyclic_schema_rejected_without_crashing();
     expect_invalid_schema(NULL);
 }
 
@@ -768,7 +888,7 @@ test_scalar_set_and_get(void)
     CHECK(strcmp(jushell_path_segment(path, 0), "timeout") == 0);
     jushell_result_destroy(result);
 
-    value = jushell_value_int64(42);
+    value = jushell_value_int64(42, NULL);
     CHECK(value != NULL);
     result = jushell_tree_set(tree, path, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
@@ -811,7 +931,7 @@ test_representative_schema_tree(void)
     set_uint64(tree, "/mtu", 9000);
 
     target = path("/interfaces/wan/enabled", &result);
-    value = jushell_value_bool(true);
+    value = jushell_value_bool(true, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -819,7 +939,7 @@ test_representative_schema_tree(void)
     jushell_value_destroy(value);
 
     target = path("/interfaces/wan/family/inet", &result);
-    value = jushell_value_enum("inet", 4);
+    value = jushell_value_enum("inet", 4, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -833,7 +953,7 @@ test_representative_schema_tree(void)
     }
     jushell_result_destroy(result);
     jushell_value_destroy(value);
-    value = jushell_value_enum("ipx", 3);
+    value = jushell_value_enum("ipx", 3, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
     jushell_result_destroy(result);
@@ -841,7 +961,7 @@ test_representative_schema_tree(void)
     jushell_path_destroy(target);
 
     target = path("/description", &result);
-    value = jushell_value_string("edge", 4);
+    value = jushell_value_string("edge", 4, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -849,7 +969,7 @@ test_representative_schema_tree(void)
     jushell_path_destroy(target);
 
     target = path("/offset", &result);
-    value = jushell_value_int64(-7);
+    value = jushell_value_int64(-7, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -861,7 +981,7 @@ test_representative_schema_tree(void)
     jushell_path_destroy(target);
 
     target = path("/threshold", &result);
-    value = jushell_value_double(1.5);
+    value = jushell_value_double(1.5, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -890,13 +1010,41 @@ test_representative_schema_tree(void)
     jushell_result_destroy(result);
     jushell_path_destroy(target);
 
+    target = path("/servers/warn/port/extra", &result);
+    value = jushell_value_uint64(1, NULL);
+    result = jushell_tree_set(tree, target, value);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_PATH);
+    CHECK(jushell_result_warning_count(result) == 1);
+    CHECK(jushell_result_warning(result, 0) != NULL);
+    if (jushell_result_warning(result, 0) != NULL) {
+        CHECK(
+            strcmp(jushell_result_warning(result, 0), "map key warning") == 0);
+    }
+    jushell_result_destroy(result);
+    jushell_path_destroy(target);
+    jushell_value_destroy(value);
+
+    target = path("/servers/warn/port", &result);
+    value = jushell_value_uint64(8081, NULL);
+    result = jushell_tree_set(tree, target, value);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_result_warning_count(result) == 1);
+    CHECK(jushell_result_warning(result, 0) != NULL);
+    if (jushell_result_warning(result, 0) != NULL) {
+        CHECK(
+            strcmp(jushell_result_warning(result, 0), "map key warning") == 0);
+    }
+    jushell_result_destroy(result);
+    jushell_path_destroy(target);
+    jushell_value_destroy(value);
+
     target = path("/interfaces/wan/name", &result);
-    value = jushell_value_string("wan2", 4);
+    value = jushell_value_string("wan2", 4, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
     jushell_result_destroy(result);
     jushell_value_destroy(value);
-    value = jushell_value_string("wan", 3);
+    value = jushell_value_string("wan", 3, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -907,7 +1055,7 @@ test_representative_schema_tree(void)
     jushell_path_destroy(target);
 
     target = path("/mtu", &result);
-    value = jushell_value_string("not-a-number", 12);
+    value = jushell_value_string("not-a-number", 12, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
     jushell_result_destroy(result);
@@ -915,7 +1063,7 @@ test_representative_schema_tree(void)
     jushell_path_destroy(target);
 
     target = path("/unknown", &result);
-    value = jushell_value_uint64(1);
+    value = jushell_value_uint64(1, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_PATH);
     CHECK(jushell_result_path(result) != NULL);
@@ -931,7 +1079,7 @@ test_representative_schema_tree(void)
     jushell_result_destroy(result);
 
     target = path("/mtu", &result);
-    value = jushell_value_uint64(1500);
+    value = jushell_value_uint64(1500, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
@@ -960,7 +1108,7 @@ test_representative_schema_tree(void)
     jushell_path_destroy(target);
 
     target = path("/servers/bad/port", &result);
-    value = jushell_value_uint64(1);
+    value = jushell_value_uint64(1, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
     CHECK(jushell_result_message(result) != NULL);
@@ -971,7 +1119,7 @@ test_representative_schema_tree(void)
     jushell_value_destroy(value);
 
     target = path("/mtu", &result);
-    value = jushell_value_uint64(0);
+    value = jushell_value_uint64(0, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_VALIDATION_FAILED);
     CHECK(jushell_result_message(result) != NULL);
@@ -985,7 +1133,7 @@ test_representative_schema_tree(void)
     jushell_value_destroy(value);
 
     target = path("/mtu", &result);
-    value = jushell_value_uint64(9000);
+    value = jushell_value_uint64(9000, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     CHECK(jushell_result_warning_count(result) == 1);
@@ -995,7 +1143,7 @@ test_representative_schema_tree(void)
     CHECK(strcmp(jushell_result_path(result), "/mtu") == 0);
     jushell_result_destroy(result);
     jushell_value_destroy(value);
-    value = jushell_value_uint64(1500);
+    value = jushell_value_uint64(1500, NULL);
     result = jushell_tree_set(tree, target, value);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
