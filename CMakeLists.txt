@@ -51,6 +51,22 @@ add_executable(jushell_commit_tests tests/test_commit.c)
 target_link_libraries(jushell_commit_tests PRIVATE jushell::jushell)
 add_test(NAME jushell_commit_tests COMMAND jushell_commit_tests)
 
+add_library(
+    jushell_commit_header_compile
+    OBJECT
+    tests/commit_header_compile.c
+)
+target_include_directories(
+    jushell_commit_header_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(
+    jushell_commit_header_compile
+    PRIVATE
+        json-c::json-c
+)
+
 add_executable(jushell_umbrella_compile tests/umbrella_compile.c)
 target_link_libraries(jushell_umbrella_compile PRIVATE jushell::jushell)
 add_test(NAME jushell_umbrella_compile COMMAND jushell_umbrella_compile)

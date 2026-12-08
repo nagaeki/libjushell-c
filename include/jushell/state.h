@@ -35,6 +35,16 @@ jushell_state_store_read_document(
     const char *name,
     jushell_result **result);
 
+/*
+ * Returns true when an entry exists. Callers should still use read_document
+ * to reject directories, symlinks, and other non-regular files.
+ */
+JUSHELL_PUBLIC bool
+jushell_state_store_document_exists(
+    const jushell_state_store *store,
+    const char *name,
+    jushell_result **result);
+
 JUSHELL_PUBLIC jushell_result *
 jushell_state_store_write_document(
     jushell_state_store *store,
@@ -280,6 +290,51 @@ read_error:
             JUSHELL_STATUS_IO_ERROR, "state document could not be read");
     }
     return NULL;
+}
+
+bool
+jushell_state_store_document_exists(
+    const jushell_state_store *store,
+    const char *name,
+    jushell_result **result)
+{
+    struct stat metadata;
+
+    if (result != NULL) {
+        *result = NULL;
+    }
+    if (store == NULL || !jushell_state_document_name_valid(name)) {
+        if (result != NULL) {
+            *result = jushell_state_result(
+                JUSHELL_STATUS_INVALID_VALUE,
+                "state document name is invalid");
+        }
+        return false;
+    }
+    if (fstatat(
+            store->directory_fd,
+            name,
+            &metadata,
+            AT_SYMLINK_NOFOLLOW) == 0) {
+        if (result != NULL) {
+            *result = jushell_state_result(
+                JUSHELL_STATUS_OK, "state document exists");
+        }
+        return true;
+    }
+    if (errno == ENOENT) {
+        if (result != NULL) {
+            *result = jushell_state_result(
+                JUSHELL_STATUS_OK, "state document is absent");
+        }
+        return false;
+    }
+    if (result != NULL) {
+        *result = jushell_state_result(
+            JUSHELL_STATUS_IO_ERROR,
+            "state document existence could not be determined");
+    }
+    return false;
 }
 
 jushell_result *

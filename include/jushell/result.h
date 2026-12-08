@@ -37,6 +37,11 @@ typedef enum jushell_status {
 JUSHELL_PUBLIC jushell_status
 jushell_result_status(const jushell_result *result);
 
+JUSHELL_PUBLIC jushell_result *
+jushell_result_create(
+    jushell_status status,
+    const char *message);
+
 JUSHELL_PUBLIC const char *
 jushell_result_message(const jushell_result *result);
 
@@ -57,6 +62,9 @@ jushell_result_fail(
 
 JUSHELL_PUBLIC bool
 jushell_result_add_warning(jushell_result *result, const char *warning);
+
+JUSHELL_PUBLIC bool
+jushell_result_set_path(jushell_result *result, const char *path);
 
 JUSHELL_PUBLIC void
 jushell_result_destroy(jushell_result *result);
@@ -111,7 +119,7 @@ jushell_result_new(jushell_status status, const char *message)
 }
 
 static bool
-jushell_result_set_path(jushell_result *result, const char *path)
+jushell_result_set_path_owned(jushell_result *result, const char *path)
 {
     char *copy = NULL;
     if (result == NULL) {
@@ -134,6 +142,14 @@ jushell_status
 jushell_result_status(const jushell_result *result)
 {
     return result == NULL ? JUSHELL_STATUS_INTERNAL_ERROR : result->status;
+}
+
+jushell_result *
+jushell_result_create(
+    jushell_status status,
+    const char *message)
+{
+    return jushell_result_new(status, message);
 }
 
 const char *
@@ -214,6 +230,12 @@ jushell_result_add_warning(jushell_result *result, const char *warning)
     memcpy(copy, warning, length + 1);
     result->warnings[result->warning_count++] = copy;
     return true;
+}
+
+bool
+jushell_result_set_path(jushell_result *result, const char *path)
+{
+    return jushell_result_set_path_owned(result, path);
 }
 
 void

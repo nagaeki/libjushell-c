@@ -10,6 +10,12 @@
 
 typedef struct jushell_commit_context jushell_commit_context;
 typedef struct jushell_commit_config jushell_commit_config;
+typedef struct jushell_pending_commit jushell_pending_commit;
+
+typedef enum jushell_recovery_decision {
+    JUSHELL_RECOVERY_ACCEPT_NEW = 1,
+    JUSHELL_RECOVERY_RESTORE_PRIOR = 2
+} jushell_recovery_decision;
 
 typedef jushell_status (*jushell_candidate_validator_fn)(
     void *context,
@@ -30,6 +36,13 @@ typedef jushell_status (*jushell_finalize_fn)(
     uint64_t revision_id,
     jushell_result *result);
 
+typedef jushell_status (*jushell_recovery_fn)(
+    void *context,
+    jushell_commit_context *commit,
+    const jushell_pending_commit *pending,
+    jushell_recovery_decision *decision,
+    jushell_result *result);
+
 struct jushell_commit_config {
     uint32_t abi_version;
     size_t struct_size;
@@ -42,6 +55,10 @@ struct jushell_commit_config {
     void *apply_context;
     jushell_finalize_fn finalize;
     void *finalize_context;
+    jushell_recovery_fn recovery;
+    void *recovery_context;
+    const void *host_metadata;
+    size_t host_metadata_length;
 };
 
 /*
@@ -115,12 +132,12 @@ jushell_commit_context_close(jushell_commit_context *commit);
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 struct jushell_commit_context {
     jushell_state_store *store;
     jushell_tree *candidate;
     jushell_tree *committed;
+    const jushell_node_desc *schema;
     size_t retention_limit;
     uint64_t current_revision;
     uint64_t candidate_base_revision;
@@ -130,7 +147,7 @@ struct jushell_commit_context {
 static jushell_result *
 jushell_commit_error(jushell_status status, const char *message)
 {
-    return jushell_result_new(status, message);
+    return jushell_result_create(status, message);
 }
 
 static bool
@@ -157,75 +174,190 @@ jushell_commit_schema_child(
     return NULL;
 }
 
-static json_object *
-jushell_commit_node_json(const jushell_tree_node *node)
+typedef struct jushell_commit_path_builder {
+    char **segments;
+    size_t count;
+    size_t capacity;
+} jushell_commit_path_builder;
+
+static bool
+jushell_commit_path_append(
+    jushell_commit_path_builder *builder,
+    const char *segment)
 {
-    const jushell_node_desc *schema = node->schema;
+    if (builder->count == builder->capacity) {
+        size_t next_capacity =
+            builder->capacity == 0 ? 8 : builder->capacity * 2;
+        char **next = realloc(
+            builder->segments, next_capacity * sizeof(*next));
+        if (next == NULL) {
+            return false;
+        }
+        builder->segments = next;
+        builder->capacity = next_capacity;
+    }
+    builder->segments[builder->count] = (char *)segment;
+    ++builder->count;
+    return true;
+}
 
-    if (schema->kind == JUSHELL_NODE_LEAF) {
-        const jushell_value *value = node->value;
+static jushell_path *
+jushell_commit_path_current(
+    const jushell_commit_path_builder *builder,
+    jushell_result **result)
+{
+    return jushell_path_from_segments(
+        (const char *const *)builder->segments,
+        builder->count,
+        result);
+}
+
+static json_object *
+jushell_commit_value_json(const jushell_value *value)
+{
+    if (value == NULL) {
+        return NULL;
+    }
+    switch (jushell_value_type(value)) {
+    case JUSHELL_LEAF_STRING:
+    case JUSHELL_LEAF_ENUM: {
+        size_t length = 0;
+        const char *text = jushell_value_as_string(value, &length);
+        return text != NULL && length <= INT_MAX
+                   ? json_object_new_string_len(text, (int)length)
+                   : NULL;
+    }
+    case JUSHELL_LEAF_INT64:
+        return json_object_new_int64(jushell_value_as_int64(value));
+    case JUSHELL_LEAF_UINT64:
+        return json_object_new_uint64(jushell_value_as_uint64(value));
+    case JUSHELL_LEAF_DOUBLE:
+        return json_object_new_double(jushell_value_as_double(value));
+    case JUSHELL_LEAF_BOOL:
+        return json_object_new_boolean(jushell_value_as_bool(value));
+    default:
+        return NULL;
+    }
+}
+
+static json_object *
+jushell_commit_node_json(
+    const jushell_tree *tree,
+    jushell_commit_path_builder *path_builder,
+    jushell_result **result)
+{
+    jushell_path *path = NULL;
+    jushell_result *query_result = NULL;
+    jushell_node_kind kind;
+    json_object *container;
+    size_t index = 0;
+    const char *child_name;
+
+    path = jushell_commit_path_current(path_builder, &query_result);
+    if (path == NULL) {
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        return NULL;
+    }
+    kind = jushell_tree_kind_at(
+        tree, path, &query_result);
+    if (kind == 0) {
+        jushell_path_destroy(path);
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        return NULL;
+    }
+    jushell_result_destroy(query_result);
+    if (kind == JUSHELL_NODE_LEAF) {
+        const jushell_value *value =
+            jushell_tree_get(tree, path, &query_result);
+        json_object *serialized;
+
+        jushell_path_destroy(path);
         if (value == NULL) {
+            if (result != NULL) {
+                *result = query_result;
+            } else {
+                jushell_result_destroy(query_result);
+            }
             return NULL;
         }
-        switch (value->type) {
-        case JUSHELL_LEAF_STRING:
-            if (value->length > INT_MAX) {
-                return NULL;
-            }
-            return json_object_new_string_len(value->text, (int)value->length);
-        case JUSHELL_LEAF_ENUM:
-            if (value->length > INT_MAX) {
-                return NULL;
-            }
-            return json_object_new_string_len(value->text, (int)value->length);
-        case JUSHELL_LEAF_INT64:
-            return json_object_new_int64(value->data.int64_value);
-        case JUSHELL_LEAF_UINT64:
-            return json_object_new_uint64(value->data.uint64_value);
-        case JUSHELL_LEAF_DOUBLE:
-            return json_object_new_double(value->data.double_value);
-        case JUSHELL_LEAF_BOOL:
-            return json_object_new_boolean(value->data.bool_value);
-        default:
-            return NULL;
+        jushell_result_destroy(query_result);
+        serialized = jushell_commit_value_json(value);
+        if (serialized == NULL && result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR,
+                "candidate value could not be serialized");
         }
+        return serialized;
     }
+    container =
+        kind == JUSHELL_NODE_LIST
+            ? json_object_new_array()
+            : json_object_new_object();
+    if (container == NULL) {
+        jushell_path_destroy(path);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    while ((child_name = jushell_tree_child_name_at(
+                tree, path, index)) != NULL) {
+        json_object *child;
+        if (!jushell_commit_path_append(path_builder, child_name)) {
+            if (result != NULL) {
+                *result = jushell_commit_error(
+                    JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+            }
+            json_object_put(container);
+            jushell_path_destroy(path);
+            return NULL;
+        }
+        child = jushell_commit_node_json(tree, path_builder, result);
+        --path_builder->count;
+        if (child == NULL) {
+            json_object_put(container);
+            jushell_path_destroy(path);
+            return NULL;
+        }
+        if (kind == JUSHELL_NODE_LIST) {
+            if (json_object_array_add(container, child) != 0) {
+                json_object_put(child);
+                json_object_put(container);
+                if (result != NULL) {
+                    *result = jushell_commit_error(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                jushell_path_destroy(path);
+                return NULL;
+            }
+        } else {
+            json_object_object_add(container, child_name, child);
+        }
+        ++index;
+    }
+    jushell_path_destroy(path);
+    return container;
+}
 
-    if (schema->kind == JUSHELL_NODE_LIST) {
-        json_object *array = json_object_new_array();
-        if (array == NULL) {
-            return NULL;
-        }
-        for (const jushell_tree_node *child = node->children;
-             child != NULL;
-             child = child->next) {
-            json_object *item = jushell_commit_node_json(child);
-            if (item == NULL || json_object_array_add(array, item) != 0) {
-                json_object_put(item);
-                json_object_put(array);
-                return NULL;
-            }
-        }
-        return array;
-    }
-
-    {
-        json_object *object = json_object_new_object();
-        if (object == NULL) {
-            return NULL;
-        }
-        for (const jushell_tree_node *child = node->children;
-             child != NULL;
-             child = child->next) {
-            json_object *value = jushell_commit_node_json(child);
-            if (value == NULL) {
-                json_object_put(object);
-                return NULL;
-            }
-            json_object_object_add(object, child->name, value);
-        }
-        return object;
-    }
+static json_object *
+jushell_commit_tree_json(
+    const jushell_tree *tree,
+    jushell_result **result)
+{
+    jushell_commit_path_builder path_builder = {NULL, 0, 0};
+    json_object *configuration =
+        jushell_commit_node_json(tree, &path_builder, result);
+    free(path_builder.segments);
+    return configuration;
 }
 
 static char *
@@ -255,7 +387,7 @@ jushell_commit_candidate_json(
         error_message = "candidate envelope allocation failed";
         goto internal_error;
     }
-    configuration = jushell_commit_node_json(tree->root);
+    configuration = jushell_commit_tree_json(tree, NULL);
     if (configuration == NULL) {
         error_message = "candidate configuration allocation failed";
         goto internal_error;
@@ -311,28 +443,6 @@ internal_error:
             error_message);
     }
     return NULL;
-}
-
-static bool
-jushell_commit_segments_append(
-    char ***segments,
-    size_t *count,
-    size_t *capacity,
-    const char *segment)
-{
-    if (*count == *capacity) {
-        size_t next_capacity = *capacity == 0 ? 8 : *capacity * 2;
-        char **next = realloc(
-            *segments, next_capacity * sizeof(**segments));
-        if (next == NULL) {
-            return false;
-        }
-        *segments = next;
-        *capacity = next_capacity;
-    }
-    (*segments)[*count] = (char *)segment;
-    ++*count;
-    return true;
 }
 
 static bool
@@ -623,9 +733,7 @@ jushell_commit_json_to_tree(
     jushell_tree *tree,
     const jushell_node_desc *schema,
     json_object *object,
-    char **segments,
-    size_t segment_count,
-    size_t segment_capacity,
+    jushell_commit_path_builder *path_builder,
     jushell_result **result)
 {
     if (schema->kind == JUSHELL_NODE_LEAF) {
@@ -642,8 +750,7 @@ jushell_commit_json_to_tree(
             }
             return false;
         }
-        path = jushell_path_from_segments(
-            (const char *const *)segments, segment_count, result);
+        path = jushell_commit_path_current(path_builder, result);
         if (path == NULL) {
             jushell_value_destroy(value);
             return false;
@@ -665,14 +772,14 @@ jushell_commit_json_to_tree(
     }
 
     {
-        jushell_path *path = jushell_path_from_segments(
-            (const char *const *)segments, segment_count, result);
+        jushell_path *path =
+            jushell_commit_path_current(path_builder, result);
         jushell_result *mutation;
 
         if (path == NULL) {
             return false;
         }
-        if (segment_count != 0) {
+        if (path_builder->count != 0) {
             mutation = jushell_tree_edit(tree, path);
             if (jushell_result_status(mutation) != JUSHELL_STATUS_OK) {
                 jushell_result_destroy(mutation);
@@ -724,11 +831,7 @@ jushell_commit_json_to_tree(
                 }
                 return false;
             }
-            if (!jushell_commit_segments_append(
-                    &segments,
-                    &segment_count,
-                    &segment_capacity,
-                    identity)) {
+            if (!jushell_commit_path_append(path_builder, identity)) {
                 if (result != NULL) {
                     *result = jushell_commit_error(
                         JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
@@ -737,12 +840,11 @@ jushell_commit_json_to_tree(
             }
             {
                 jushell_path *item_path = jushell_path_from_segments(
-                    (const char *const *)segments,
-                    segment_count,
+                    (const char *const *)path_builder->segments,
+                    path_builder->count,
                     result);
                 bool duplicate;
                 if (item_path == NULL) {
-                    free(segments);
                     return false;
                 }
                 duplicate = jushell_tree_contains(tree, item_path);
@@ -753,7 +855,6 @@ jushell_commit_json_to_tree(
                             JUSHELL_STATUS_STATE_CORRUPT,
                             "candidate list identity is duplicated");
                     }
-                    free(segments);
                     return false;
                 }
             }
@@ -761,14 +862,11 @@ jushell_commit_json_to_tree(
                     tree,
                     schema->list_item,
                     item,
-                    segments,
-                    segment_count,
-                    segment_capacity,
+                    path_builder,
                     result)) {
-                free(segments);
                 return false;
             }
-            --segment_count;
+            --path_builder->count;
         }
         return true;
     }
@@ -790,31 +888,23 @@ jushell_commit_json_to_tree(
                     : schema->dynamic_child;
 
             if (child_schema == NULL ||
-                !jushell_commit_segments_append(
-                    &segments,
-                    &segment_count,
-                    &segment_capacity,
-                    key)) {
+                !jushell_commit_path_append(path_builder, key)) {
                 if (result != NULL) {
                     *result = jushell_commit_error(
                         JUSHELL_STATUS_STATE_CORRUPT,
                         "candidate contains an unknown field");
                 }
-                free(segments);
                 return false;
             }
             if (!jushell_commit_json_to_tree(
                     tree,
                     child_schema,
                     child,
-                    segments,
-                    segment_count,
-                    segment_capacity,
+                    path_builder,
                     result)) {
-                free(segments);
                 return false;
             }
-            --segment_count;
+            --path_builder->count;
         }
     }
     return true;
@@ -825,7 +915,6 @@ jushell_commit_load_candidate(
     jushell_commit_context *commit,
     jushell_result **result)
 {
-    struct stat metadata;
     jushell_state_document *document;
     const char *bytes;
     size_t length;
@@ -837,28 +926,29 @@ jushell_commit_load_candidate(
     json_object *base_revision = NULL;
     enum json_tokener_error parse_error;
     jushell_result *read_result = NULL;
-    char **segments = NULL;
+    jushell_result *exists_result = NULL;
+    jushell_commit_path_builder path_builder = {NULL, 0, 0};
     jushell_tree *candidate;
 
-    if (fstatat(
-            commit->store->directory_fd,
-            "candidate.json",
-            &metadata,
-            AT_SYMLINK_NOFOLLOW) != 0) {
-        if (errno == ENOENT) {
+    if (!jushell_state_store_document_exists(
+            commit->store, "candidate.json", &exists_result)) {
+        bool absent =
+            jushell_result_status(exists_result) == JUSHELL_STATUS_OK;
+        if (!absent && result != NULL) {
+            *result = exists_result;
+        } else {
+            jushell_result_destroy(exists_result);
+        }
+        if (absent) {
             if (result != NULL) {
                 *result = jushell_commit_error(
                     JUSHELL_STATUS_OK, "commit context opened");
             }
             return true;
         }
-        if (result != NULL) {
-            *result = jushell_commit_error(
-                JUSHELL_STATUS_IO_ERROR,
-                "candidate document could not be inspected");
-        }
         return false;
     }
+    jushell_result_destroy(exists_result);
 
     document = jushell_state_store_read_document(
         commit->store, "candidate.json", &read_result);
@@ -963,7 +1053,7 @@ jushell_commit_load_candidate(
         return false;
     }
 
-    candidate = jushell_tree_create(commit->candidate->schema, NULL);
+    candidate = jushell_tree_create(commit->schema, NULL);
     if (candidate == NULL) {
         json_object_put(envelope);
         if (result != NULL) {
@@ -974,17 +1064,16 @@ jushell_commit_load_candidate(
     }
     if (!jushell_commit_json_to_tree(
             candidate,
-            candidate->schema,
+            commit->schema,
             configuration,
-            segments,
-            0,
-            0,
+            &path_builder,
             result)) {
         jushell_tree_destroy(candidate);
         json_object_put(envelope);
+        free(path_builder.segments);
         return false;
     }
-    free(segments);
+    free(path_builder.segments);
     json_object_put(envelope);
     jushell_tree_destroy(commit->candidate);
     commit->candidate = candidate;
@@ -1009,7 +1098,7 @@ jushell_commit_context_open(
     }
     if (!jushell_commit_config_valid(config)) {
         if (result != NULL) {
-            *result = jushell_result_new(
+            *result = jushell_result_create(
                 JUSHELL_STATUS_INVALID_VALUE,
                 "commit configuration is invalid");
         }
@@ -1019,13 +1108,14 @@ jushell_commit_context_open(
     commit = calloc(1, sizeof(*commit));
     if (commit == NULL) {
         if (result != NULL) {
-            *result = jushell_result_new(
+            *result = jushell_result_create(
                 JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
         }
         return NULL;
     }
     commit->retention_limit =
         config->retention_limit == 0 ? 50 : config->retention_limit;
+    commit->schema = config->schema;
 
     commit->candidate = jushell_tree_create(config->schema, &tree_result);
     if (commit->candidate == NULL) {
