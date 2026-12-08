@@ -8,10 +8,11 @@ revision, commit, and recovery workflow around it.
 
 ## Project status
 
-This is an early-stage implementation. The result, schema, tree, and state
-components are available under `<jushell/...>`. The broader design described
-in [`SPEC.md`](SPEC.md) also covers revision history, commits, rendering, and
-the interactive shell, but those components are not implemented yet.
+This is an early-stage implementation. The result, schema, tree, state, and
+commit components are available under `<jushell/...>`. The Commit Context
+currently owns the durable editable Candidate and virtual empty Committed
+Configuration; revision publication, recovery, rendering, and the interactive
+shell remain future work described in [`SPEC.md`](SPEC.md).
 
 ## Current capabilities
 
@@ -27,6 +28,11 @@ the interactive shell, but those components are not implemented yet.
 - State Store initialization with a private directory and exclusive writer lock.
 - Atomic state-document replacement with file and directory synchronization.
 - Symlink rejection and safe cleanup of interrupted temporary documents.
+- Direct Commit Context use without a Shell Engine.
+- Durable Candidate mutations for typed values, container creation, and
+  deletion, with persistence across close and reopen.
+- Commit-owned writer-lock ownership and read-only Candidate and Committed
+  Configuration handles.
 
 The public umbrella header is `<jushell/jushell.h>`. Its current component
 headers are:
@@ -37,6 +43,7 @@ headers are:
 | `<jushell/schema.h>` | Schema descriptors and validation |
 | `<jushell/tree.h>` | Paths, values, and configuration trees |
 | `<jushell/state.h>` | State Directory, writer lock, and atomic documents |
+| `<jushell/commit.h>` | Durable Candidate lifecycle and safe mutations |
 
 See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
 object, map, list, enum, and validator schema, and
@@ -47,6 +54,7 @@ document behavior.
 
 - A C99 compiler
 - CMake 3.16 or newer
+- `json-c`
 
 ## Build and test
 

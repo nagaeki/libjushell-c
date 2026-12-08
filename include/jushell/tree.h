@@ -113,6 +113,22 @@ jushell_tree_kind_at(
     const jushell_path *path,
     jushell_result **result);
 
+JUSHELL_PUBLIC jushell_leaf_type
+jushell_tree_leaf_type_at(
+    const jushell_tree *tree,
+    const jushell_path *path,
+    jushell_result **result);
+
+/*
+ * Child names are returned in stored order: schema order for objects,
+ * bytewise order for maps, and insertion order for named-list items.
+ */
+JUSHELL_PUBLIC const char *
+jushell_tree_child_name_at(
+    const jushell_tree *tree,
+    const jushell_path *path,
+    size_t index);
+
 JUSHELL_PUBLIC void
 jushell_tree_destroy(jushell_tree *tree);
 
@@ -1486,6 +1502,73 @@ jushell_tree_kind_at(
         *result = jushell_result_new(JUSHELL_STATUS_OK, "path found");
     }
     return node->schema->kind;
+}
+
+jushell_leaf_type
+jushell_tree_leaf_type_at(
+    const jushell_tree *tree,
+    const jushell_path *path,
+    jushell_result **result)
+{
+    const jushell_node_desc *schema;
+    size_t segment_count;
+    if (result != NULL) {
+        *result = NULL;
+    }
+    segment_count = path == NULL ? 0 : jushell_path_segment_count(path);
+    schema = tree == NULL ? NULL : tree->schema;
+    for (size_t i = 0; schema != NULL && i < segment_count; ++i) {
+        const char *segment = jushell_path_segment(path, i);
+        if (schema->kind == JUSHELL_NODE_OBJECT) {
+            schema = jushell_schema_child_named(schema, segment);
+        } else if (schema->kind == JUSHELL_NODE_MAP) {
+            schema = schema->dynamic_child;
+        } else if (schema->kind == JUSHELL_NODE_LIST) {
+            schema = schema->list_item;
+        } else {
+            schema = NULL;
+        }
+    }
+    if (schema == NULL || schema->kind != JUSHELL_NODE_LEAF) {
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INVALID_PATH,
+                "path does not name a leaf");
+            (void)jushell_result_set_path(
+                *result, jushell_path_text(path));
+        }
+        return 0;
+    }
+    if (result != NULL) {
+        *result = jushell_result_new(
+            JUSHELL_STATUS_OK, "leaf type found");
+    }
+    return schema->leaf_type;
+}
+
+const char *
+jushell_tree_child_name_at(
+    const jushell_tree *tree,
+    const jushell_path *path,
+    size_t index)
+{
+    jushell_tree_node *node;
+    if (tree == NULL || path == NULL) {
+        return NULL;
+    }
+    node = jushell_tree_resolve(tree->root, path);
+    if (node == NULL || node->schema->kind == JUSHELL_NODE_LEAF) {
+        return NULL;
+    }
+    for (jushell_tree_node *child = node->children;
+         child != NULL;
+         child = child->next) {
+        if (index == 0) {
+            return child->name;
+        }
+        --index;
+    }
+    return NULL;
 }
 
 void

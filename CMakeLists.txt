@@ -6,8 +6,12 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
+find_package(json-c CONFIG REQUIRED)
+
 add_library(jushell src/jushell_impl.c)
 add_library(jushell::jushell ALIAS jushell)
+
+target_link_libraries(jushell PRIVATE json-c::json-c)
 
 target_include_directories(
     jushell
@@ -42,6 +46,10 @@ add_test(
 add_executable(jushell_state_tests tests/test_state.c)
 target_link_libraries(jushell_state_tests PRIVATE jushell::jushell)
 add_test(NAME jushell_state_tests COMMAND jushell_state_tests)
+
+add_executable(jushell_commit_tests tests/test_commit.c)
+target_link_libraries(jushell_commit_tests PRIVATE jushell::jushell)
+add_test(NAME jushell_commit_tests COMMAND jushell_commit_tests)
 
 add_executable(jushell_umbrella_compile tests/umbrella_compile.c)
 target_link_libraries(jushell_umbrella_compile PRIVATE jushell::jushell)
