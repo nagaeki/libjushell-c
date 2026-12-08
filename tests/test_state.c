@@ -133,13 +133,7 @@ test_writer_lock_is_exclusive_and_released_on_close(void)
           JUSHELL_STATUS_STATE_LOCKED);
 
     jushell_state_store_close(store);
-    result = NULL;
-    store = jushell_state_store_open(state_directory, &result);
-    CHECK(store != NULL);
-    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
-
-    jushell_state_store_close(store);
-    jushell_result_destroy(result);
+    CHECK(open_state_in_child(state_directory) == JUSHELL_STATUS_OK);
     remove_state_directory(parent, state_directory);
 }
 

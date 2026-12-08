@@ -68,7 +68,6 @@ jushell_state_store_close(jushell_state_store *store);
 #include <unistd.h>
 
 struct jushell_state_store {
-    char *directory;
     int directory_fd;
     int lock_fd;
     unsigned long temporary_sequence;
@@ -484,7 +483,6 @@ jushell_state_store_open(const char *state_directory, jushell_result **result)
     jushell_state_store *store;
     struct stat metadata;
     struct flock lock;
-    size_t length;
     bool created = false;
 
     if (result != NULL) {
@@ -509,17 +507,6 @@ jushell_state_store_open(const char *state_directory, jushell_result **result)
     }
     store->directory_fd = -1;
     store->lock_fd = -1;
-    length = strlen(state_directory);
-    store->directory = malloc(length + 1);
-    if (store->directory == NULL) {
-        free(store);
-        if (result != NULL) {
-            *result = jushell_state_result(
-                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
-        }
-        return NULL;
-    }
-    memcpy(store->directory, state_directory, length + 1);
 
     if (mkdir(state_directory, 0700) == 0) {
         created = true;
@@ -598,7 +585,6 @@ jushell_state_store_close(jushell_state_store *store)
     if (store->directory_fd >= 0) {
         (void)close(store->directory_fd);
     }
-    free(store->directory);
     free(store);
 }
 #endif
