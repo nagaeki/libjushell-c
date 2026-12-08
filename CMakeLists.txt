@@ -26,6 +26,10 @@ target_link_libraries(jushell_tests PRIVATE jushell::jushell)
 
 add_test(NAME jushell_tests COMMAND jushell_tests)
 
+add_executable(jushell_state_tests tests/test_state.c)
+target_link_libraries(jushell_state_tests PRIVATE jushell::jushell)
+add_test(NAME jushell_state_tests COMMAND jushell_state_tests)
+
 add_executable(jushell_umbrella_compile tests/umbrella_compile.c)
 target_link_libraries(jushell_umbrella_compile PRIVATE jushell::jushell)
 add_test(NAME jushell_umbrella_compile COMMAND jushell_umbrella_compile)

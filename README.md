@@ -8,11 +8,10 @@ revision, commit, and recovery workflow around it.
 
 ## Project status
 
-This is an early-stage implementation. The result, schema, and tree components
-are available under `<jushell/...>`. The broader design described in
-[`SPEC.md`](SPEC.md) also covers state storage, revision history, commits,
-rendering, and the interactive shell, but those components are not implemented
-yet.
+This is an early-stage implementation. The result, schema, tree, and state
+components are available under `<jushell/...>`. The broader design described
+in [`SPEC.md`](SPEC.md) also covers revision history, commits, rendering, and
+the interactive shell, but those components are not implemented yet.
 
 ## Current capabilities
 
@@ -25,6 +24,9 @@ yet.
 - Opaque paths, typed values, and configuration trees.
 - Transactional in-memory edits: failed mutations leave the tree unchanged.
 - Structured results with status codes, messages, paths, and warnings.
+- State Store initialization with a private directory and exclusive writer lock.
+- Atomic state-document replacement with file and directory synchronization.
+- Symlink rejection and safe cleanup of interrupted temporary documents.
 
 The public umbrella header is `<jushell/jushell.h>`. Its current component
 headers are:
@@ -34,9 +36,12 @@ headers are:
 | `<jushell/result.h>` | Statuses, messages, paths, and warnings |
 | `<jushell/schema.h>` | Schema descriptors and validation |
 | `<jushell/tree.h>` | Paths, values, and configuration trees |
+| `<jushell/state.h>` | State Directory, writer lock, and atomic documents |
 
 See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
-object, map, list, enum, and validator schema.
+object, map, list, enum, and validator schema, and
+[`tests/test_state.c`](tests/test_state.c) for State Store lifecycle and atomic
+document behavior.
 
 ## Requirements
 
