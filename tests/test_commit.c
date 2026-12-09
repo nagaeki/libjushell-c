@@ -118,6 +118,30 @@ reject_bad_map_key(
     return JUSHELL_STATUS_OK;
 }
 
+static jushell_status
+reject_reserved_interface_name(
+    void *context,
+    const jushell_path *path,
+    const jushell_value *previous,
+    const jushell_value *proposed,
+    jushell_result *result)
+{
+    const char *name;
+
+    (void)context;
+    (void)path;
+    (void)previous;
+    name = jushell_value_as_string(proposed, NULL);
+    if (name != NULL && strcmp(name, "_reserved") == 0) {
+        jushell_result_fail(
+            result,
+            JUSHELL_STATUS_VALIDATION_FAILED,
+            "interface name rejected");
+        return JUSHELL_STATUS_VALIDATION_FAILED;
+    }
+    return JUSHELL_STATUS_OK;
+}
+
 static const char *const mode_values[] = {"inet", "inet6"};
 
 static const jushell_node_desc editable_interface_children[] = {
@@ -135,7 +159,7 @@ static const jushell_node_desc editable_interface_children[] = {
         JUSHELL_LEAF_STRING,
         NULL,
         0,
-        NULL,
+        reject_reserved_interface_name,
         NULL,
         NULL,
         NULL,
@@ -664,6 +688,80 @@ test_failed_mutation_leaves_memory_and_document_unchanged(void)
 }
 
 static void
+test_named_list_identity_validator_rejects_new_item(void)
+{
+    char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
+    char state_directory[1024];
+    char candidate_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    jushell_commit_context *context;
+    jushell_result *result = NULL;
+    jushell_path *target;
+    char *before;
+    char *after;
+    size_t before_length;
+    size_t after_length;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        candidate_path,
+        sizeof(candidate_path),
+        "%s/candidate.json",
+        state_directory);
+    memset(&config, 0, sizeof(config));
+    config.abi_version = JUSHELL_ABI_VERSION;
+    config.struct_size = sizeof(config);
+    config.state_directory = state_directory;
+    config.schema = &editable_root_schema;
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    target = jushell_path_create(
+        "/interfaces/wan/mtu", strlen("/interfaces/wan/mtu"), &result);
+    result = jushell_commit_context_set_text(context, target, "1500", 4);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    jushell_path_destroy(target);
+
+    before = read_file(candidate_path, &before_length);
+    CHECK(before != NULL);
+    target = jushell_path_create(
+        "/interfaces/_reserved/mtu",
+        strlen("/interfaces/_reserved/mtu"),
+        &result);
+    result = jushell_commit_context_set_text(context, target, "1500", 4);
+    CHECK(result != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_VALIDATION_FAILED);
+    CHECK(strcmp(
+              jushell_result_message(result), "interface name rejected") == 0);
+    CHECK(strcmp(
+              jushell_result_path(result), "/interfaces/_reserved/mtu") == 0);
+    CHECK(!jushell_tree_contains(
+        jushell_commit_context_candidate(context), target));
+    jushell_result_destroy(result);
+    after = read_file(candidate_path, &after_length);
+    CHECK(after != NULL);
+    CHECK(before_length == after_length);
+    if (before != NULL && after != NULL &&
+        before_length == after_length) {
+        CHECK(memcmp(before, after, before_length) == 0);
+    }
+
+    free(before);
+    free(after);
+    jushell_path_destroy(target);
+    jushell_commit_context_close(context);
+    remove_state_directory(parent, state_directory);
+}
+
+static void
 test_typed_text_mutations_and_named_list_order_persist(void)
 {
     char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
@@ -1057,6 +1155,7 @@ main(void)
     test_direct_open_exposes_virtual_empty_roots();
     test_accepted_mutation_persists_and_reopens();
     test_failed_mutation_leaves_memory_and_document_unchanged();
+    test_named_list_identity_validator_rejects_new_item();
     test_typed_text_mutations_and_named_list_order_persist();
     test_edit_and_delete_persist_through_commit_context();
     test_commit_context_owns_writer_lock();

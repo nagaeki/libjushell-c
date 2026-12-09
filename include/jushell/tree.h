@@ -1007,6 +1007,76 @@ jushell_tree_walk(
                             JUSHELL_STATUS_INTERNAL_ERROR, *error),
                         warnings);
                 }
+                if (identity_schema->validator != NULL) {
+                    const char **identity_segments;
+                    jushell_path *identity_path;
+                    jushell_result *path_result = NULL;
+                    jushell_result *validation;
+                    jushell_status validation_status;
+
+                    identity_segments = malloc(
+                        (i + 2) * sizeof(*identity_segments));
+                    if (identity_segments == NULL) {
+                        jushell_tree_node_destroy(identity_node);
+                        jushell_tree_node_destroy(child);
+                        return jushell_tree_result_with_warnings(
+                            jushell_result_new(
+                                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory"),
+                            warnings);
+                    }
+                    for (size_t j = 0; j <= i; ++j) {
+                        identity_segments[j] = path->segments[j];
+                    }
+                    identity_segments[i + 1] = identity_schema->name;
+                    identity_path = jushell_path_from_segments(
+                        identity_segments, i + 2, &path_result);
+                    free(identity_segments);
+                    if (identity_path == NULL) {
+                        jushell_tree_node_destroy(identity_node);
+                        jushell_tree_node_destroy(child);
+                        return jushell_tree_result_with_warnings(
+                            path_result, warnings);
+                    }
+                    validation =
+                        jushell_result_new(JUSHELL_STATUS_OK, NULL);
+                    if (validation == NULL) {
+                        jushell_path_destroy(identity_path);
+                        jushell_tree_node_destroy(identity_node);
+                        jushell_tree_node_destroy(child);
+                        return jushell_tree_result_with_warnings(
+                            jushell_result_new(
+                                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory"),
+                            warnings);
+                    }
+                    validation_status = identity_schema->validator(
+                        identity_schema->validator_context,
+                        identity_path,
+                        NULL,
+                        identity_node->value,
+                        validation);
+                    if (validation_status != JUSHELL_STATUS_OK) {
+                        if (jushell_result_status(validation) ==
+                            JUSHELL_STATUS_OK) {
+                            jushell_result_fail(
+                                validation,
+                                validation_status,
+                                "node validation failed");
+                        }
+                        jushell_path_destroy(identity_path);
+                        jushell_tree_node_destroy(identity_node);
+                        jushell_tree_node_destroy(child);
+                        return jushell_tree_result_with_warnings(
+                            validation, warnings);
+                    }
+                    jushell_path_destroy(identity_path);
+                    if (!jushell_tree_result_accumulate(
+                            &warnings, validation)) {
+                        jushell_tree_node_destroy(identity_node);
+                        jushell_tree_node_destroy(child);
+                        return jushell_result_new(
+                            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                    }
+                }
                 jushell_tree_attach_child(child, identity_node);
                 jushell_tree_attach_child(*current, child);
             }
