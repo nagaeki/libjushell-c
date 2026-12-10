@@ -9,10 +9,10 @@ revision, commit, and recovery workflow around it.
 ## Project status
 
 This is an early-stage implementation. The result, schema, tree, state, and
-commit components are available under `<jushell/...>`. The Commit Context
-currently owns the durable editable Candidate and virtual empty Committed
-Configuration; revision publication, recovery, rendering, and the interactive
-shell remain future work described in [`SPEC.md`](SPEC.md).
+commit components are available under `<jushell/...>`. The Commit Context owns
+the durable editable Candidate and publishes successful Commits as immutable
+Revisions and Committed Configuration. Pending-commit recovery, rendering, and
+the interactive shell remain future work described in [`SPEC.md`](SPEC.md).
 
 ## Current capabilities
 
@@ -31,6 +31,11 @@ shell remain future work described in [`SPEC.md`](SPEC.md).
 - Direct Commit Context use without a Shell Engine.
 - Durable Candidate mutations for typed values, container creation, and
   deletion, with persistence across close and reopen.
+- Required-field and consumer validation before Commit side effects.
+- Optional Apply and Finalize callbacks with immutable Candidate and Committed
+  Configuration snapshots.
+- Monotonic Revision publication with parent metadata and canonical
+  configuration checksums.
 - Commit-owned writer-lock ownership and read-only Candidate and Committed
   Configuration handles.
 

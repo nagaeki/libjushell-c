@@ -95,6 +95,14 @@ jushell_commit_context_current_revision(
     const jushell_commit_context *commit);
 
 /*
+ * A successful commit validates and applies a dirty Candidate, then durably
+ * publishes a new Revision and Committed Configuration. A clean Candidate
+ * returns JUSHELL_STATUS_NO_CHANGES without invoking apply.
+ */
+JUSHELL_PUBLIC jushell_result *
+jushell_commit_context_commit(jushell_commit_context *commit);
+
+/*
  * Commit-owned mutations validate and persist a complete Candidate before it
  * becomes visible through the read-only Candidate handle.
  */
@@ -132,6 +140,7 @@ jushell_commit_context_close(jushell_commit_context *commit);
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 struct jushell_commit_context {
     jushell_state_store *store;
@@ -141,6 +150,14 @@ struct jushell_commit_context {
     size_t retention_limit;
     uint64_t current_revision;
     uint64_t candidate_base_revision;
+    jushell_candidate_validator_fn candidate_validator;
+    void *candidate_validator_context;
+    jushell_apply_fn apply;
+    void *apply_context;
+    jushell_finalize_fn finalize;
+    void *finalize_context;
+    char *host_metadata;
+    size_t host_metadata_length;
     bool dirty;
 };
 
@@ -151,6 +168,11 @@ jushell_commit_error(jushell_status status, const char *message)
 }
 
 static bool
+jushell_commit_json_has_type(
+    json_object *object,
+    json_type expected);
+
+static bool
 jushell_commit_config_valid(const jushell_commit_config *config)
 {
     return config != NULL &&
@@ -158,7 +180,9 @@ jushell_commit_config_valid(const jushell_commit_config *config)
            config->struct_size >= sizeof(*config) &&
            config->state_directory != NULL &&
            config->state_directory[0] != '\0' &&
-           config->schema != NULL;
+           config->schema != NULL &&
+           (config->host_metadata != NULL ||
+            config->host_metadata_length == 0);
 }
 
 static const jushell_node_desc *
@@ -358,6 +382,465 @@ jushell_commit_tree_json(
         jushell_commit_node_json(tree, &path_builder, result);
     free(path_builder.segments);
     return configuration;
+}
+
+typedef struct jushell_commit_sha256 {
+    uint32_t state[8];
+    uint64_t bit_count;
+    unsigned char block[64];
+    size_t block_length;
+} jushell_commit_sha256;
+
+static uint32_t
+jushell_commit_rotate_right(uint32_t value, unsigned int count)
+{
+    return (value >> count) | (value << (32u - count));
+}
+
+static void
+jushell_commit_sha256_transform(
+    jushell_commit_sha256 *context,
+    const unsigned char block[64])
+{
+    static const uint32_t constants[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t words[64];
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+    uint32_t d;
+    uint32_t e;
+    uint32_t f;
+    uint32_t g;
+    uint32_t h;
+
+    for (size_t i = 0; i < 16; ++i) {
+        words[i] =
+            ((uint32_t)block[i * 4] << 24) |
+            ((uint32_t)block[i * 4 + 1] << 16) |
+            ((uint32_t)block[i * 4 + 2] << 8) |
+            (uint32_t)block[i * 4 + 3];
+    }
+    for (size_t i = 16; i < 64; ++i) {
+        uint32_t first =
+            jushell_commit_rotate_right(words[i - 15], 7) ^
+            jushell_commit_rotate_right(words[i - 15], 18) ^
+            (words[i - 15] >> 3);
+        uint32_t second =
+            jushell_commit_rotate_right(words[i - 2], 17) ^
+            jushell_commit_rotate_right(words[i - 2], 19) ^
+            (words[i - 2] >> 10);
+        words[i] = words[i - 16] + first + words[i - 7] + second;
+    }
+
+    a = context->state[0];
+    b = context->state[1];
+    c = context->state[2];
+    d = context->state[3];
+    e = context->state[4];
+    f = context->state[5];
+    g = context->state[6];
+    h = context->state[7];
+    for (size_t i = 0; i < 64; ++i) {
+        uint32_t choice = (e & f) ^ (~e & g);
+        uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t first =
+            jushell_commit_rotate_right(e, 6) ^
+            jushell_commit_rotate_right(e, 11) ^
+            jushell_commit_rotate_right(e, 25);
+        uint32_t second =
+            jushell_commit_rotate_right(a, 2) ^
+            jushell_commit_rotate_right(a, 13) ^
+            jushell_commit_rotate_right(a, 22);
+        uint32_t first_sum = h + first + choice + constants[i] + words[i];
+        uint32_t second_sum = second + majority;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + first_sum;
+        d = c;
+        c = b;
+        b = a;
+        a = first_sum + second_sum;
+    }
+    context->state[0] += a;
+    context->state[1] += b;
+    context->state[2] += c;
+    context->state[3] += d;
+    context->state[4] += e;
+    context->state[5] += f;
+    context->state[6] += g;
+    context->state[7] += h;
+}
+
+static void
+jushell_commit_sha256_init(jushell_commit_sha256 *context)
+{
+    static const uint32_t initial_state[8] = {
+        0x6a09e667u,
+        0xbb67ae85u,
+        0x3c6ef372u,
+        0xa54ff53au,
+        0x510e527fu,
+        0x9b05688cu,
+        0x1f83d9abu,
+        0x5be0cd19u,
+    };
+
+    memcpy(context->state, initial_state, sizeof(initial_state));
+    context->bit_count = 0;
+    context->block_length = 0;
+}
+
+static void
+jushell_commit_sha256_update(
+    jushell_commit_sha256 *context,
+    const unsigned char *bytes,
+    size_t length)
+{
+    while (length != 0) {
+        size_t available = sizeof(context->block) - context->block_length;
+        size_t amount = length < available ? length : available;
+
+        memcpy(context->block + context->block_length, bytes, amount);
+        context->block_length += amount;
+        context->bit_count += (uint64_t)amount * 8u;
+        bytes += amount;
+        length -= amount;
+        if (context->block_length == sizeof(context->block)) {
+            jushell_commit_sha256_transform(context, context->block);
+            context->block_length = 0;
+        }
+    }
+}
+
+static void
+jushell_commit_sha256_final(
+    jushell_commit_sha256 *context,
+    unsigned char digest[32])
+{
+    static const unsigned char final_byte = 0x80u;
+    unsigned char zero = 0;
+    unsigned char length_bytes[8];
+    uint64_t bit_count = context->bit_count;
+
+    jushell_commit_sha256_update(context, &final_byte, 1);
+    while (context->block_length != 56) {
+        jushell_commit_sha256_update(context, &zero, 1);
+    }
+    for (size_t i = 0; i < sizeof(length_bytes); ++i) {
+        length_bytes[7 - i] = (unsigned char)(bit_count & 0xffu);
+        bit_count >>= 8;
+    }
+    jushell_commit_sha256_update(
+        context, length_bytes, sizeof(length_bytes));
+    for (size_t i = 0; i < 8; ++i) {
+        digest[i * 4] = (unsigned char)(context->state[i] >> 24);
+        digest[i * 4 + 1] = (unsigned char)(context->state[i] >> 16);
+        digest[i * 4 + 2] = (unsigned char)(context->state[i] >> 8);
+        digest[i * 4 + 3] = (unsigned char)context->state[i];
+    }
+}
+
+static bool
+jushell_commit_checksum(
+    json_object *configuration,
+    char checksum[65])
+{
+    static const char hexadecimal[] = "0123456789abcdef";
+    const char *serialized = json_object_to_json_string_ext(
+        configuration, JSON_C_TO_STRING_PLAIN);
+    unsigned char digest[32];
+    jushell_commit_sha256 context;
+
+    if (serialized == NULL) {
+        return false;
+    }
+    jushell_commit_sha256_init(&context);
+    jushell_commit_sha256_update(
+        &context,
+        (const unsigned char *)serialized,
+        strlen(serialized));
+    jushell_commit_sha256_final(&context, digest);
+    for (size_t i = 0; i < sizeof(digest); ++i) {
+        checksum[i * 2] = hexadecimal[digest[i] >> 4];
+        checksum[i * 2 + 1] = hexadecimal[digest[i] & 0x0fu];
+    }
+    checksum[64] = '\0';
+    return true;
+}
+
+static char *
+jushell_commit_document_copy(
+    json_object *document,
+    size_t *length,
+    jushell_result **result)
+{
+    const char *serialized;
+    char *copy;
+    size_t serialized_length;
+
+    serialized = json_object_to_json_string_ext(
+        document, JSON_C_TO_STRING_PLAIN);
+    if (serialized == NULL) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR,
+                "state document formatting failed");
+        }
+        return NULL;
+    }
+    serialized_length = strlen(serialized);
+    copy = malloc(serialized_length);
+    if (copy == NULL) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    memcpy(copy, serialized, serialized_length);
+    if (length != NULL) {
+        *length = serialized_length;
+    }
+    return copy;
+}
+
+static bool
+jushell_commit_timestamp(char timestamp[21])
+{
+    time_t now = time(NULL);
+    struct tm utc;
+    static const char format[] = "%Y-%m-%dT%H:%M:%SZ";
+    size_t length;
+
+    if (now == (time_t)-1 || gmtime_r(&now, &utc) == NULL) {
+        return false;
+    }
+    length = strftime(timestamp, 21, format, &utc);
+    return length == 20;
+}
+
+static json_object *
+jushell_commit_metadata_json(
+    const jushell_commit_context *commit,
+    jushell_result **result)
+{
+    json_object *metadata;
+    json_object *parsed_metadata;
+    json_tokener *tokener;
+    enum json_tokener_error parse_error;
+    char *terminated;
+
+    metadata = json_object_new_object();
+    if (metadata == NULL) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    if (commit->host_metadata_length == 0) {
+        return metadata;
+    }
+    if (commit->host_metadata_length > INT_MAX) {
+        json_object_put(metadata);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INVALID_VALUE,
+                "host metadata is too large");
+        }
+        return NULL;
+    }
+    terminated = malloc(commit->host_metadata_length + 1);
+    if (terminated == NULL) {
+        json_object_put(metadata);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    memcpy(
+        terminated,
+        commit->host_metadata,
+        commit->host_metadata_length);
+    terminated[commit->host_metadata_length] = '\0';
+    tokener = json_tokener_new();
+    if (tokener == NULL) {
+        free(terminated);
+        json_object_put(metadata);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    parsed_metadata = json_tokener_parse_ex(
+        tokener,
+        terminated,
+        (int)commit->host_metadata_length);
+    parse_error = json_tokener_get_error(tokener);
+    if (parse_error != json_tokener_success ||
+        json_tokener_get_parse_end(tokener) !=
+            commit->host_metadata_length ||
+        !jushell_commit_json_has_type(parsed_metadata, json_type_object)) {
+        json_tokener_free(tokener);
+        json_object_put(parsed_metadata);
+        json_object_put(metadata);
+        free(terminated);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INVALID_VALUE,
+                "host metadata is not a JSON object");
+        }
+        return NULL;
+    }
+    json_tokener_free(tokener);
+    free(terminated);
+    json_object_put(metadata);
+    return parsed_metadata;
+}
+
+static json_object *
+jushell_commit_revision_json(
+    uint64_t revision_id,
+    uint64_t parent_id,
+    const char *committed_at,
+    const char checksum[65],
+    json_object *metadata)
+{
+    json_object *revision = json_object_new_object();
+    json_object *id = json_object_new_uint64(revision_id);
+    json_object *parent = parent_id == 0
+                              ? json_object_new_null()
+                              : json_object_new_uint64(parent_id);
+    json_object *committed = json_object_new_string(committed_at);
+    json_object *checksum_json = json_object_new_string(checksum);
+
+    if (revision == NULL || id == NULL || committed == NULL ||
+        checksum_json == NULL ||
+        (parent_id != 0 && parent == NULL)) {
+        json_object_put(id);
+        json_object_put(parent);
+        json_object_put(committed);
+        json_object_put(checksum_json);
+        json_object_put(revision);
+        return NULL;
+    }
+    json_object_object_add(revision, "id", id);
+    json_object_object_add(revision, "parent_id", parent);
+    json_object_object_add(revision, "committed_at", committed);
+    json_object_object_add(revision, "checksum", checksum_json);
+    json_object_object_add(revision, "metadata", json_object_get(metadata));
+    return revision;
+}
+
+static char *
+jushell_commit_publication_json(
+    json_object *configuration,
+    uint64_t revision_id,
+    uint64_t parent_id,
+    const char *committed_at,
+    const char checksum[65],
+    json_object *metadata,
+    size_t *length,
+    jushell_result **result)
+{
+    json_object *document = json_object_new_object();
+    json_object *format_version = json_object_new_int(1);
+    json_object *revision = jushell_commit_revision_json(
+        revision_id,
+        parent_id,
+        committed_at,
+        checksum,
+        metadata);
+    char *copy;
+
+    if (document == NULL || format_version == NULL || revision == NULL) {
+        json_object_put(format_version);
+        json_object_put(revision);
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    json_object_object_add(document, "format_version", format_version);
+    json_object_object_add(document, "revision", revision);
+    json_object_object_add(
+        document, "configuration", json_object_get(configuration));
+    copy = jushell_commit_document_copy(document, length, result);
+    json_object_put(document);
+    return copy;
+}
+
+static char *
+jushell_commit_pending_json(
+    json_object *configuration,
+    const char *phase,
+    uint64_t revision_id,
+    uint64_t parent_id,
+    const char *committed_at,
+    const char checksum[65],
+    json_object *metadata,
+    size_t *length,
+    jushell_result **result)
+{
+    json_object *document = json_object_new_object();
+    json_object *format_version = json_object_new_int(1);
+    json_object *phase_json = json_object_new_string(phase);
+    json_object *prior = parent_id == 0
+                             ? json_object_new_null()
+                             : json_object_new_uint64(parent_id);
+    json_object *proposed = jushell_commit_revision_json(
+        revision_id,
+        parent_id,
+        committed_at,
+        checksum,
+        metadata);
+    char *copy;
+
+    if (document == NULL || format_version == NULL || phase_json == NULL ||
+        (parent_id != 0 && prior == NULL) || proposed == NULL) {
+        json_object_put(format_version);
+        json_object_put(phase_json);
+        json_object_put(prior);
+        json_object_put(proposed);
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    json_object_object_add(document, "format_version", format_version);
+    json_object_object_add(document, "phase", phase_json);
+    json_object_object_add(document, "prior_revision", prior);
+    json_object_object_add(document, "proposed_revision", proposed);
+    json_object_object_add(
+        document, "configuration", json_object_get(configuration));
+    copy = jushell_commit_document_copy(document, length, result);
+    json_object_put(document);
+    return copy;
 }
 
 static char *
@@ -910,6 +1393,243 @@ jushell_commit_json_to_tree(
     return true;
 }
 
+static json_object *
+jushell_commit_read_json_document(
+    jushell_commit_context *commit,
+    const char *name,
+    jushell_result **result)
+{
+    jushell_state_document *document;
+    const char *bytes;
+    size_t length;
+    char *terminated;
+    json_tokener *tokener;
+    json_object *parsed;
+    enum json_tokener_error parse_error;
+    jushell_result *read_result = NULL;
+
+    document = jushell_state_store_read_document(
+        commit->store, name, &read_result);
+    if (document == NULL) {
+        if (result != NULL) {
+            *result = read_result;
+        } else {
+            jushell_result_destroy(read_result);
+        }
+        return NULL;
+    }
+    jushell_result_destroy(read_result);
+    bytes = jushell_state_document_bytes(document, &length);
+    if (bytes == NULL || length > INT_MAX ||
+        memchr(bytes, '\0', length) != NULL) {
+        jushell_state_document_destroy(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "state document is malformed");
+        }
+        return NULL;
+    }
+    terminated = malloc(length + 1);
+    if (terminated == NULL) {
+        jushell_state_document_destroy(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    memcpy(terminated, bytes, length);
+    terminated[length] = '\0';
+    jushell_state_document_destroy(document);
+    tokener = json_tokener_new();
+    if (tokener == NULL) {
+        free(terminated);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    parsed = json_tokener_parse_ex(tokener, terminated, (int)length);
+    parse_error = json_tokener_get_error(tokener);
+    if (parse_error != json_tokener_success ||
+        json_tokener_get_parse_end(tokener) != length ||
+        !jushell_commit_json_has_type(parsed, json_type_object)) {
+        json_tokener_free(tokener);
+        json_object_put(parsed);
+        free(terminated);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "state document is malformed");
+        }
+        return NULL;
+    }
+    json_tokener_free(tokener);
+    free(terminated);
+    return parsed;
+}
+
+static bool
+jushell_commit_checksum_is_valid(const char *checksum, size_t length)
+{
+    if (checksum == NULL || length != 64) {
+        return false;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        if (!((checksum[i] >= '0' && checksum[i] <= '9') ||
+              (checksum[i] >= 'a' && checksum[i] <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool
+jushell_commit_load_current(
+    jushell_commit_context *commit,
+    jushell_result **result)
+{
+    json_object *document = NULL;
+    json_object *format_version = NULL;
+    json_object *revision = NULL;
+    json_object *id = NULL;
+    json_object *parent = NULL;
+    json_object *committed_at = NULL;
+    json_object *checksum = NULL;
+    json_object *metadata = NULL;
+    json_object *configuration = NULL;
+    jushell_result *exists_result = NULL;
+    jushell_result *query_result = NULL;
+    jushell_commit_path_builder path_builder = {NULL, 0, 0};
+    jushell_tree *committed = NULL;
+    const char *checksum_text;
+    const char *committed_text;
+    size_t checksum_length = 0;
+    size_t committed_length = 0;
+    char calculated_checksum[65];
+    uint64_t revision_id;
+    uint64_t parent_id = 0;
+
+    if (!jushell_state_store_document_exists(
+            commit->store, "current.json", &exists_result)) {
+        bool absent =
+            jushell_result_status(exists_result) == JUSHELL_STATUS_OK;
+        if (!absent && result != NULL) {
+            *result = exists_result;
+        } else {
+            jushell_result_destroy(exists_result);
+        }
+        return absent;
+    }
+    jushell_result_destroy(exists_result);
+    document = jushell_commit_read_json_document(
+        commit, "current.json", result);
+    if (document == NULL) {
+        return false;
+    }
+    if (!json_object_object_get_ex(
+            document, "format_version", &format_version) ||
+        !jushell_commit_json_has_type(format_version, json_type_int) ||
+        !json_object_object_get_ex(document, "revision", &revision) ||
+        !jushell_commit_json_has_type(revision, json_type_object) ||
+        !json_object_object_get_ex(revision, "id", &id) ||
+        !jushell_commit_json_has_type(id, json_type_int) ||
+        !json_object_object_get_ex(revision, "parent_id", &parent) ||
+        !json_object_object_get_ex(
+            revision, "committed_at", &committed_at) ||
+        !jushell_commit_json_string(
+            committed_at, &committed_text, &committed_length) ||
+        !json_object_object_get_ex(
+            revision, "checksum", &checksum) ||
+        !jushell_commit_json_string(
+            checksum, &checksum_text, &checksum_length) ||
+        !json_object_object_get_ex(revision, "metadata", &metadata) ||
+        !jushell_commit_json_has_type(metadata, json_type_object) ||
+        !json_object_object_get_ex(
+            document, "configuration", &configuration) ||
+        !jushell_commit_json_has_type(configuration, json_type_object)) {
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "current revision document is malformed");
+        }
+        return false;
+    }
+    if (json_object_get_int64(format_version) != 1) {
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_UNSUPPORTED_STATE_VERSION,
+                "current state version is unsupported");
+        }
+        return false;
+    }
+    if (json_object_get_int64(id) <= 0 ||
+        committed_length == 0) {
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "current revision metadata is malformed");
+        }
+        return false;
+    }
+    revision_id = json_object_get_uint64(id);
+    if (json_object_get_type(parent) == json_type_null) {
+        parent_id = 0;
+    } else if (jushell_commit_json_has_type(parent, json_type_int) &&
+               json_object_get_int64(parent) > 0) {
+        parent_id = json_object_get_uint64(parent);
+    }
+    if ((json_object_get_type(parent) != json_type_null &&
+         parent_id == 0) ||
+        parent_id >= revision_id ||
+        !jushell_commit_checksum_is_valid(
+            checksum_text, checksum_length) ||
+        !jushell_commit_checksum(configuration, calculated_checksum) ||
+        memcmp(checksum_text, calculated_checksum, 64) != 0) {
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "current revision checksum or parent is invalid");
+        }
+        return false;
+    }
+    committed = jushell_tree_create(commit->schema, &query_result);
+    if (committed == NULL) {
+        json_object_put(document);
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        return false;
+    }
+    jushell_result_destroy(query_result);
+    query_result = NULL;
+    if (!jushell_commit_json_to_tree(
+            committed,
+            commit->schema,
+            configuration,
+            &path_builder,
+            result)) {
+        free(path_builder.segments);
+        jushell_tree_destroy(committed);
+        json_object_put(document);
+        return false;
+    }
+    free(path_builder.segments);
+    json_object_put(document);
+    jushell_tree_destroy(commit->committed);
+    commit->committed = committed;
+    commit->current_revision = revision_id;
+    return true;
+}
+
 static bool
 jushell_commit_load_candidate(
     jushell_commit_context *commit,
@@ -940,6 +1660,18 @@ jushell_commit_load_candidate(
             jushell_result_destroy(exists_result);
         }
         if (absent) {
+            candidate = jushell_tree_copy(commit->committed, NULL);
+            if (candidate == NULL) {
+                if (result != NULL) {
+                    *result = jushell_commit_error(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                return false;
+            }
+            jushell_tree_destroy(commit->candidate);
+            commit->candidate = candidate;
+            commit->candidate_base_revision = commit->current_revision;
+            commit->dirty = false;
             if (result != NULL) {
                 *result = jushell_commit_error(
                     JUSHELL_STATUS_OK, "commit context opened");
@@ -1116,6 +1848,29 @@ jushell_commit_context_open(
     commit->retention_limit =
         config->retention_limit == 0 ? 50 : config->retention_limit;
     commit->schema = config->schema;
+    commit->candidate_validator = config->candidate_validator;
+    commit->candidate_validator_context =
+        config->candidate_validator_context;
+    commit->apply = config->apply;
+    commit->apply_context = config->apply_context;
+    commit->finalize = config->finalize;
+    commit->finalize_context = config->finalize_context;
+    if (config->host_metadata_length != 0) {
+        commit->host_metadata = malloc(config->host_metadata_length);
+        if (commit->host_metadata == NULL) {
+            if (result != NULL) {
+                *result = jushell_result_create(
+                    JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+            }
+            free(commit);
+            return NULL;
+        }
+        memcpy(
+            commit->host_metadata,
+            config->host_metadata,
+            config->host_metadata_length);
+        commit->host_metadata_length = config->host_metadata_length;
+    }
 
     commit->candidate = jushell_tree_create(config->schema, &tree_result);
     if (commit->candidate == NULL) {
@@ -1124,6 +1879,7 @@ jushell_commit_context_open(
         } else {
             jushell_result_destroy(tree_result);
         }
+        free(commit->host_metadata);
         free(commit);
         return NULL;
     }
@@ -1138,6 +1894,7 @@ jushell_commit_context_open(
             jushell_result_destroy(tree_result);
         }
         jushell_tree_destroy(commit->candidate);
+        free(commit->host_metadata);
         free(commit);
         return NULL;
     }
@@ -1148,7 +1905,12 @@ jushell_commit_context_open(
     if (commit->store == NULL) {
         jushell_tree_destroy(commit->candidate);
         jushell_tree_destroy(commit->committed);
+        free(commit->host_metadata);
         free(commit);
+        return NULL;
+    }
+    if (!jushell_commit_load_current(commit, result)) {
+        jushell_commit_context_close(commit);
         return NULL;
     }
     if (!jushell_commit_load_candidate(commit, result)) {
@@ -1190,6 +1952,549 @@ jushell_commit_context_current_revision(
     const jushell_commit_context *commit)
 {
     return commit == NULL ? 0 : commit->current_revision;
+}
+
+static bool
+jushell_commit_validate_required_node(
+    const jushell_tree *tree,
+    const jushell_node_desc *schema,
+    jushell_commit_path_builder *path_builder,
+    jushell_result **result)
+{
+    jushell_path *path = NULL;
+    jushell_result *query_result = NULL;
+    bool present;
+    size_t index = 0;
+    const char *child_name;
+
+    path = jushell_commit_path_current(path_builder, &query_result);
+    if (path == NULL) {
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        return false;
+    }
+    present = jushell_tree_contains(tree, path);
+    if (!present) {
+        if (!schema->required) {
+            jushell_path_destroy(path);
+            return true;
+        }
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_VALIDATION_FAILED,
+                "required configuration field is missing");
+            (void)jushell_result_set_path(result == NULL ? NULL : *result,
+                                          jushell_path_text(path));
+        }
+        jushell_path_destroy(path);
+        return false;
+    }
+
+    if (schema->kind == JUSHELL_NODE_OBJECT) {
+        for (index = 0; index < schema->child_count; ++index) {
+            if (!jushell_commit_path_append(
+                    path_builder, schema->children[index].name)) {
+                if (result != NULL) {
+                    *result = jushell_commit_error(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                jushell_path_destroy(path);
+                return false;
+            }
+            if (!jushell_commit_validate_required_node(
+                    tree,
+                    &schema->children[index],
+                    path_builder,
+                    result)) {
+                --path_builder->count;
+                jushell_path_destroy(path);
+                return false;
+            }
+            --path_builder->count;
+        }
+    } else if (schema->kind == JUSHELL_NODE_MAP) {
+        while ((child_name = jushell_tree_child_name_at(
+                    tree, path, index)) != NULL) {
+            if (!jushell_commit_path_append(path_builder, child_name)) {
+                if (result != NULL) {
+                    *result = jushell_commit_error(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                jushell_path_destroy(path);
+                return false;
+            }
+            if (!jushell_commit_validate_required_node(
+                    tree,
+                    schema->dynamic_child,
+                    path_builder,
+                    result)) {
+                --path_builder->count;
+                jushell_path_destroy(path);
+                return false;
+            }
+            --path_builder->count;
+            ++index;
+        }
+    } else if (schema->kind == JUSHELL_NODE_LIST) {
+        while ((child_name = jushell_tree_child_name_at(
+                    tree, path, index)) != NULL) {
+            if (!jushell_commit_path_append(path_builder, child_name)) {
+                if (result != NULL) {
+                    *result = jushell_commit_error(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                jushell_path_destroy(path);
+                return false;
+            }
+            if (!jushell_commit_validate_required_node(
+                    tree,
+                    schema->list_item,
+                    path_builder,
+                    result)) {
+                --path_builder->count;
+                jushell_path_destroy(path);
+                return false;
+            }
+            --path_builder->count;
+            ++index;
+        }
+    }
+    jushell_path_destroy(path);
+    return true;
+}
+
+static jushell_result *
+jushell_commit_validate_required_fields(const jushell_commit_context *commit)
+{
+    jushell_commit_path_builder path_builder = {NULL, 0, 0};
+    jushell_result *result = NULL;
+    bool valid = jushell_commit_validate_required_node(
+        commit->candidate, commit->schema, &path_builder, &result);
+
+    free(path_builder.segments);
+    if (!valid) {
+        return result != NULL
+                   ? result
+                   : jushell_commit_error(
+                         JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    jushell_result_destroy(result);
+    return NULL;
+}
+
+static jushell_result *
+jushell_commit_validate_whole_candidate(jushell_commit_context *commit)
+{
+    jushell_tree *candidate_snapshot;
+    jushell_tree *committed_snapshot;
+    jushell_result *callback_result;
+    jushell_status callback_status;
+
+    if (commit->candidate_validator == NULL) {
+        return NULL;
+    }
+    candidate_snapshot = jushell_tree_copy(commit->candidate, NULL);
+    committed_snapshot = jushell_tree_copy(commit->committed, NULL);
+    if (candidate_snapshot == NULL || committed_snapshot == NULL) {
+        jushell_tree_destroy(candidate_snapshot);
+        jushell_tree_destroy(committed_snapshot);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    callback_result =
+        jushell_result_create(JUSHELL_STATUS_OK, NULL);
+    if (callback_result == NULL) {
+        jushell_tree_destroy(candidate_snapshot);
+        jushell_tree_destroy(committed_snapshot);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    callback_status = commit->candidate_validator(
+        commit->candidate_validator_context,
+        candidate_snapshot,
+        committed_snapshot,
+        callback_result);
+    jushell_tree_destroy(candidate_snapshot);
+    jushell_tree_destroy(committed_snapshot);
+    if (callback_status == JUSHELL_STATUS_OK) {
+        jushell_result_destroy(callback_result);
+        return NULL;
+    }
+    if (jushell_result_status(callback_result) == JUSHELL_STATUS_OK) {
+        jushell_result_fail(
+            callback_result,
+            callback_status,
+            "whole candidate validation failed");
+    }
+    return callback_result;
+}
+
+static jushell_result *
+jushell_commit_run_apply(jushell_commit_context *commit)
+{
+    jushell_tree *candidate_snapshot;
+    jushell_tree *committed_snapshot;
+    jushell_result *callback_result;
+    jushell_status callback_status;
+
+    if (commit->apply == NULL) {
+        return NULL;
+    }
+    candidate_snapshot = jushell_tree_copy(commit->candidate, NULL);
+    committed_snapshot = jushell_tree_copy(commit->committed, NULL);
+    if (candidate_snapshot == NULL || committed_snapshot == NULL) {
+        jushell_tree_destroy(candidate_snapshot);
+        jushell_tree_destroy(committed_snapshot);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    callback_result =
+        jushell_result_create(JUSHELL_STATUS_OK, NULL);
+    if (callback_result == NULL) {
+        jushell_tree_destroy(candidate_snapshot);
+        jushell_tree_destroy(committed_snapshot);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    callback_status = commit->apply(
+        commit->apply_context,
+        commit,
+        candidate_snapshot,
+        committed_snapshot,
+        callback_result);
+    jushell_tree_destroy(candidate_snapshot);
+    jushell_tree_destroy(committed_snapshot);
+    if (callback_status == JUSHELL_STATUS_OK) {
+        jushell_result_destroy(callback_result);
+        return NULL;
+    }
+    if (jushell_result_status(callback_result) == JUSHELL_STATUS_OK) {
+        jushell_result_fail(
+            callback_result,
+            JUSHELL_STATUS_APPLY_FAILED,
+            "consumer apply failed");
+    }
+    return callback_result;
+}
+
+static jushell_result *
+jushell_commit_run_finalize(
+    jushell_commit_context *commit,
+    uint64_t revision_id)
+{
+    jushell_result *callback_result;
+    jushell_status callback_status;
+
+    if (commit->finalize == NULL) {
+        return NULL;
+    }
+    callback_result =
+        jushell_result_create(JUSHELL_STATUS_OK, NULL);
+    if (callback_result == NULL) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    callback_status = commit->finalize(
+        commit->finalize_context,
+        commit,
+        revision_id,
+        callback_result);
+    if (callback_status == JUSHELL_STATUS_OK) {
+        jushell_result_destroy(callback_result);
+        return NULL;
+    }
+    jushell_result_fail(
+        callback_result,
+        JUSHELL_STATUS_RECOVERY_REQUIRED,
+        "finalize callback failed after publication");
+    return callback_result;
+}
+
+jushell_result *
+jushell_commit_context_commit(jushell_commit_context *commit)
+{
+    jushell_result *validation;
+    jushell_result *operation_result;
+    jushell_result *cleanup_result;
+    jushell_result *pending_result = NULL;
+    json_object *configuration = NULL;
+    json_object *metadata = NULL;
+    jushell_tree *committed_snapshot = NULL;
+    char checksum[65];
+    char committed_at[21];
+    char *pending_document = NULL;
+    char *revision_document = NULL;
+    size_t pending_length = 0;
+    size_t revision_length = 0;
+    uint64_t revision_id;
+    uint64_t parent_id;
+
+    if (commit == NULL) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INVALID_VALUE, "commit context is required");
+    }
+    if (jushell_state_store_document_exists(
+            commit->store, "pending.json", &pending_result)) {
+        jushell_result_destroy(pending_result);
+        return jushell_commit_error(
+            JUSHELL_STATUS_RECOVERY_REQUIRED,
+            "pending commit must be recovered before commit");
+    }
+    if (jushell_result_status(pending_result) != JUSHELL_STATUS_OK) {
+        return pending_result;
+    }
+    jushell_result_destroy(pending_result);
+    if (!commit->dirty) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_NO_CHANGES, "candidate has no changes");
+    }
+    validation = jushell_commit_validate_required_fields(commit);
+    if (validation != NULL) {
+        return validation;
+    }
+    validation = jushell_commit_validate_whole_candidate(commit);
+    if (validation != NULL) {
+        return validation;
+    }
+    if (commit->current_revision == UINT64_MAX) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR,
+            "revision identifier space is exhausted");
+    }
+    parent_id = commit->current_revision;
+    revision_id = parent_id + 1;
+    configuration = jushell_commit_tree_json(
+        commit->candidate, &operation_result);
+    if (configuration == NULL) {
+        return operation_result;
+    }
+    if (!jushell_commit_checksum(configuration, checksum)) {
+        json_object_put(configuration);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR,
+            "candidate checksum could not be calculated");
+    }
+    metadata = jushell_commit_metadata_json(commit, &operation_result);
+    if (metadata == NULL) {
+        json_object_put(configuration);
+        return operation_result;
+    }
+    if (!jushell_commit_timestamp(committed_at)) {
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR,
+            "commit timestamp could not be created");
+    }
+    committed_snapshot = jushell_tree_copy(commit->candidate, NULL);
+    if (committed_snapshot == NULL) {
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+
+    pending_document = jushell_commit_pending_json(
+        configuration,
+        "prepared",
+        revision_id,
+        parent_id,
+        committed_at,
+        checksum,
+        metadata,
+        &pending_length,
+        &operation_result);
+    if (pending_document == NULL) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    operation_result = jushell_state_store_write_document(
+        commit->store,
+        "pending.json",
+        pending_document,
+        pending_length);
+    free(pending_document);
+    if (jushell_result_status(operation_result) != JUSHELL_STATUS_OK) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    jushell_result_destroy(operation_result);
+
+    operation_result = jushell_commit_run_apply(commit);
+    if (operation_result != NULL) {
+        cleanup_result = jushell_state_store_remove_document(
+            commit->store, "pending.json");
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        if (jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK) {
+            jushell_result_destroy(operation_result);
+            jushell_result_fail(
+                cleanup_result,
+                JUSHELL_STATUS_RECOVERY_REQUIRED,
+                "apply failed and pending commit cleanup failed");
+            return cleanup_result;
+        }
+        jushell_result_destroy(cleanup_result);
+        return operation_result;
+    }
+
+    pending_document = jushell_commit_pending_json(
+        configuration,
+        "applied",
+        revision_id,
+        parent_id,
+        committed_at,
+        checksum,
+        metadata,
+        &pending_length,
+        &operation_result);
+    if (pending_document == NULL) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    operation_result = jushell_state_store_write_document(
+        commit->store,
+        "pending.json",
+        pending_document,
+        pending_length);
+    free(pending_document);
+    if (jushell_result_status(operation_result) != JUSHELL_STATUS_OK) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    jushell_result_destroy(operation_result);
+
+    revision_document = jushell_commit_publication_json(
+        configuration,
+        revision_id,
+        parent_id,
+        committed_at,
+        checksum,
+        metadata,
+        &revision_length,
+        &operation_result);
+    if (revision_document == NULL) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    operation_result = jushell_state_store_write_revision(
+        commit->store,
+        revision_id,
+        revision_document,
+        revision_length);
+    if (jushell_result_status(operation_result) != JUSHELL_STATUS_OK) {
+        free(revision_document);
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    jushell_result_destroy(operation_result);
+
+    operation_result = jushell_state_store_write_document(
+        commit->store,
+        "current.json",
+        revision_document,
+        revision_length);
+    free(revision_document);
+    if (jushell_result_status(operation_result) != JUSHELL_STATUS_OK) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    jushell_result_destroy(operation_result);
+
+    operation_result = jushell_state_store_remove_document(
+        commit->store, "candidate.json");
+    if (jushell_result_status(operation_result) != JUSHELL_STATUS_OK) {
+        jushell_tree_destroy(committed_snapshot);
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    jushell_result_destroy(operation_result);
+    jushell_tree_destroy(commit->committed);
+    commit->committed = committed_snapshot;
+    commit->current_revision = revision_id;
+    commit->candidate_base_revision = revision_id;
+    commit->dirty = false;
+
+    pending_document = jushell_commit_pending_json(
+        configuration,
+        "published",
+        revision_id,
+        parent_id,
+        committed_at,
+        checksum,
+        metadata,
+        &pending_length,
+        &operation_result);
+    if (pending_document == NULL) {
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    operation_result = jushell_state_store_write_document(
+        commit->store,
+        "pending.json",
+        pending_document,
+        pending_length);
+    free(pending_document);
+    if (jushell_result_status(operation_result) != JUSHELL_STATUS_OK) {
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    jushell_result_destroy(operation_result);
+
+    operation_result = jushell_commit_run_finalize(commit, revision_id);
+    if (operation_result != NULL) {
+        json_object_put(metadata);
+        json_object_put(configuration);
+        return operation_result;
+    }
+    cleanup_result = jushell_state_store_remove_document(
+        commit->store, "pending.json");
+    if (jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK) {
+        json_object_put(metadata);
+        json_object_put(configuration);
+        jushell_result_fail(
+            cleanup_result,
+            JUSHELL_STATUS_RECOVERY_REQUIRED,
+            "published commit cleanup failed");
+        return cleanup_result;
+    }
+    jushell_result_destroy(cleanup_result);
+    cleanup_result =
+        jushell_state_store_cleanup_temporary_files(commit->store);
+    json_object_put(metadata);
+    json_object_put(configuration);
+    if (jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK) {
+        operation_result = jushell_commit_error(
+            JUSHELL_STATUS_OK, "commit published");
+        (void)jushell_result_add_warning(
+            operation_result, "temporary state cleanup failed");
+        jushell_result_destroy(cleanup_result);
+        return operation_result;
+    }
+    jushell_result_destroy(cleanup_result);
+    return jushell_commit_error(
+        JUSHELL_STATUS_OK, "commit published");
 }
 
 static jushell_result *
@@ -1354,6 +2659,7 @@ jushell_commit_context_close(jushell_commit_context *commit)
     jushell_state_store_close(commit->store);
     jushell_tree_destroy(commit->candidate);
     jushell_tree_destroy(commit->committed);
+    free(commit->host_metadata);
     free(commit);
 }
 #endif
