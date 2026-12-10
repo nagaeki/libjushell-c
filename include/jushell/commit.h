@@ -1954,6 +1954,25 @@ jushell_commit_context_current_revision(
     return commit == NULL ? 0 : commit->current_revision;
 }
 
+static jushell_result *
+jushell_commit_mutation_guard(const jushell_commit_context *commit)
+{
+    jushell_result *pending_result = NULL;
+
+    if (jushell_state_store_document_exists(
+            commit->store, "pending.json", &pending_result)) {
+        jushell_result_destroy(pending_result);
+        return jushell_commit_error(
+            JUSHELL_STATUS_RECOVERY_REQUIRED,
+            "pending commit must be recovered before mutation");
+    }
+    if (jushell_result_status(pending_result) != JUSHELL_STATUS_OK) {
+        return pending_result;
+    }
+    jushell_result_destroy(pending_result);
+    return NULL;
+}
+
 static bool
 jushell_commit_validate_required_node(
     const jushell_tree *tree,
@@ -1964,6 +1983,7 @@ jushell_commit_validate_required_node(
     jushell_path *path = NULL;
     jushell_result *query_result = NULL;
     bool present;
+    jushell_node_kind kind;
     size_t index = 0;
     const char *child_name;
 
@@ -1992,6 +2012,106 @@ jushell_commit_validate_required_node(
         jushell_path_destroy(path);
         return false;
     }
+    kind = jushell_tree_kind_at(tree, path, &query_result);
+    if (kind == 0) {
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        jushell_path_destroy(path);
+        return false;
+    }
+    jushell_result_destroy(query_result);
+    query_result = NULL;
+    if (kind != schema->kind) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_VALIDATION_FAILED,
+                "configuration node has the wrong structure");
+            (void)jushell_result_set_path(
+                *result, jushell_path_text(path));
+        }
+        jushell_path_destroy(path);
+        return false;
+    }
+
+    if (schema->kind == JUSHELL_NODE_LEAF) {
+        const jushell_value *value =
+            jushell_tree_get(tree, path, &query_result);
+        bool valid = value != NULL &&
+                     jushell_value_type(value) == schema->leaf_type;
+
+        if (valid && schema->leaf_type == JUSHELL_LEAF_ENUM) {
+            size_t value_length = 0;
+            const char *value_text =
+                jushell_value_as_string(value, &value_length);
+            valid = false;
+            for (size_t i = 0; i < schema->enum_count; ++i) {
+                if (strlen(schema->enum_values[i]) == value_length &&
+                    memcmp(
+                        schema->enum_values[i],
+                        value_text,
+                        value_length) == 0) {
+                    valid = true;
+                    break;
+                }
+            }
+        }
+        if (!valid) {
+            jushell_result_destroy(query_result);
+            if (result != NULL) {
+                *result = jushell_commit_error(
+                    JUSHELL_STATUS_VALIDATION_FAILED,
+                    "configuration leaf is invalid");
+                (void)jushell_result_set_path(
+                    *result, jushell_path_text(path));
+            }
+            jushell_path_destroy(path);
+            return false;
+        }
+        jushell_result_destroy(query_result);
+        query_result = NULL;
+        if (schema->validator != NULL) {
+            jushell_status callback_status;
+            jushell_result *callback_result =
+                jushell_result_create(JUSHELL_STATUS_OK, NULL);
+
+            if (callback_result == NULL) {
+                if (result != NULL) {
+                    *result = jushell_commit_error(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                jushell_path_destroy(path);
+                return false;
+            }
+            callback_status = schema->validator(
+                schema->validator_context,
+                path,
+                value,
+                value,
+                callback_result);
+            if (callback_status != JUSHELL_STATUS_OK) {
+                if (jushell_result_status(callback_result) ==
+                    JUSHELL_STATUS_OK) {
+                    jushell_result_fail(
+                        callback_result,
+                        callback_status,
+                        "node validation failed");
+                }
+                (void)jushell_result_set_path(
+                    callback_result, jushell_path_text(path));
+                if (result != NULL) {
+                    *result = callback_result;
+                } else {
+                    jushell_result_destroy(callback_result);
+                }
+                jushell_path_destroy(path);
+                return false;
+            }
+            jushell_result_destroy(callback_result);
+        }
+    }
 
     if (schema->kind == JUSHELL_NODE_OBJECT) {
         for (index = 0; index < schema->child_count; ++index) {
@@ -2018,6 +2138,42 @@ jushell_commit_validate_required_node(
     } else if (schema->kind == JUSHELL_NODE_MAP) {
         while ((child_name = jushell_tree_child_name_at(
                     tree, path, index)) != NULL) {
+            if (schema->map_key_validator != NULL) {
+                jushell_result *key_result =
+                    jushell_result_create(JUSHELL_STATUS_OK, NULL);
+                jushell_status key_status;
+
+                if (key_result == NULL) {
+                    if (result != NULL) {
+                        *result = jushell_commit_error(
+                            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                    }
+                    jushell_path_destroy(path);
+                    return false;
+                }
+                key_status = schema->map_key_validator(
+                    schema->map_key_validator_context,
+                    child_name,
+                    strlen(child_name),
+                    key_result);
+                if (key_status != JUSHELL_STATUS_OK) {
+                    if (jushell_result_status(key_result) ==
+                        JUSHELL_STATUS_OK) {
+                        jushell_result_fail(
+                            key_result,
+                            key_status,
+                            "map-key validation failed");
+                    }
+                    if (result != NULL) {
+                        *result = key_result;
+                    } else {
+                        jushell_result_destroy(key_result);
+                    }
+                    jushell_path_destroy(path);
+                    return false;
+                }
+                jushell_result_destroy(key_result);
+            }
             if (!jushell_commit_path_append(path_builder, child_name)) {
                 if (result != NULL) {
                     *result = jushell_commit_error(
@@ -2067,7 +2223,8 @@ jushell_commit_validate_required_node(
 }
 
 static jushell_result *
-jushell_commit_validate_required_fields(const jushell_commit_context *commit)
+jushell_commit_validate_candidate_structure(
+    const jushell_commit_context *commit)
 {
     jushell_commit_path_builder path_builder = {NULL, 0, 0};
     jushell_result *result = NULL;
@@ -2171,12 +2328,10 @@ jushell_commit_run_apply(jushell_commit_context *commit)
         jushell_result_destroy(callback_result);
         return NULL;
     }
-    if (jushell_result_status(callback_result) == JUSHELL_STATUS_OK) {
-        jushell_result_fail(
-            callback_result,
-            JUSHELL_STATUS_APPLY_FAILED,
-            "consumer apply failed");
-    }
+    jushell_result_fail(
+        callback_result,
+        JUSHELL_STATUS_APPLY_FAILED,
+        "consumer apply failed");
     return callback_result;
 }
 
@@ -2251,7 +2406,7 @@ jushell_commit_context_commit(jushell_commit_context *commit)
         return jushell_commit_error(
             JUSHELL_STATUS_NO_CHANGES, "candidate has no changes");
     }
-    validation = jushell_commit_validate_required_fields(commit);
+    validation = jushell_commit_validate_candidate_structure(commit);
     if (validation != NULL) {
         return validation;
     }
@@ -2545,11 +2700,16 @@ jushell_commit_context_set(
 {
     jushell_tree *working;
     jushell_result *mutation;
+    jushell_result *guard;
 
     if (commit == NULL || path == NULL || value == NULL) {
         return jushell_commit_error(
             JUSHELL_STATUS_INVALID_VALUE,
             "commit context, path, and value are required");
+    }
+    guard = jushell_commit_mutation_guard(commit);
+    if (guard != NULL) {
+        return guard;
     }
     working = jushell_tree_copy(commit->candidate, NULL);
     if (working == NULL) {
@@ -2611,11 +2771,16 @@ jushell_commit_context_edit(
 {
     jushell_tree *working;
     jushell_result *mutation;
+    jushell_result *guard;
 
     if (commit == NULL || path == NULL) {
         return jushell_commit_error(
             JUSHELL_STATUS_INVALID_VALUE,
             "commit context and path are required");
+    }
+    guard = jushell_commit_mutation_guard(commit);
+    if (guard != NULL) {
+        return guard;
     }
     working = jushell_tree_copy(commit->candidate, NULL);
     if (working == NULL) {
@@ -2634,11 +2799,16 @@ jushell_commit_context_delete(
 {
     jushell_tree *working;
     jushell_result *mutation;
+    jushell_result *guard;
 
     if (commit == NULL || path == NULL) {
         return jushell_commit_error(
             JUSHELL_STATUS_INVALID_VALUE,
             "commit context and path are required");
+    }
+    guard = jushell_commit_mutation_guard(commit);
+    if (guard != NULL) {
+        return guard;
     }
     working = jushell_tree_copy(commit->candidate, NULL);
     if (working == NULL) {

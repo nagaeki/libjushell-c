@@ -353,12 +353,13 @@ jushell_state_store_document_exists(
     return false;
 }
 
-jushell_result *
-jushell_state_store_write_document(
+static jushell_result *
+jushell_state_store_write_document_mode(
     jushell_state_store *store,
     const char *name,
     const void *bytes,
-    size_t length)
+    size_t length,
+    bool replace)
 {
     char temporary_name[96];
     int file = -1;
@@ -370,7 +371,7 @@ jushell_state_store_write_document(
             JUSHELL_STATUS_INVALID_VALUE,
             "state document write arguments are invalid");
     }
-    if (!jushell_state_destination_is_replaceable(store, name)) {
+    if (replace && !jushell_state_destination_is_replaceable(store, name)) {
         return jushell_state_result(
             JUSHELL_STATUS_IO_ERROR,
             "state document destination is not replaceable");
@@ -420,18 +421,32 @@ jushell_state_store_write_document(
     }
     file = -1;
 
-    if (!jushell_state_destination_is_replaceable(store, name)) {
-        (void)unlinkat(store->directory_fd, temporary_name, 0);
-        return jushell_state_result(
-            JUSHELL_STATUS_IO_ERROR,
-            "state document destination is not replaceable");
-    }
-    if (renameat(
-            store->directory_fd,
-            temporary_name,
-            store->directory_fd,
-            name) != 0) {
-        goto write_error;
+    if (replace) {
+        if (!jushell_state_destination_is_replaceable(store, name)) {
+            (void)unlinkat(store->directory_fd, temporary_name, 0);
+            return jushell_state_result(
+                JUSHELL_STATUS_IO_ERROR,
+                "state document destination is not replaceable");
+        }
+        if (renameat(
+                store->directory_fd,
+                temporary_name,
+                store->directory_fd,
+                name) != 0) {
+            goto write_error;
+        }
+    } else {
+        if (linkat(
+                store->directory_fd,
+                temporary_name,
+                store->directory_fd,
+                name,
+                0) != 0) {
+            goto write_error;
+        }
+        if (unlinkat(store->directory_fd, temporary_name, 0) != 0) {
+            goto write_error;
+        }
     }
     if (jushell_state_sync_fd(store->directory_fd) != 0) {
         return jushell_state_result(
@@ -448,6 +463,17 @@ write_error:
     (void)unlinkat(store->directory_fd, temporary_name, 0);
     return jushell_state_result(
         JUSHELL_STATUS_IO_ERROR, "state document could not be written");
+}
+
+jushell_result *
+jushell_state_store_write_document(
+    jushell_state_store *store,
+    const char *name,
+    const void *bytes,
+    size_t length)
+{
+    return jushell_state_store_write_document_mode(
+        store, name, bytes, length, true);
 }
 
 jushell_result *
@@ -559,8 +585,8 @@ jushell_state_store_write_revision(
     memset(&revision_store, 0, sizeof(revision_store));
     revision_store.directory_fd = revision_fd;
     revision_store.lock_fd = -1;
-    result = jushell_state_store_write_document(
-        &revision_store, name, bytes, length);
+    result = jushell_state_store_write_document_mode(
+        &revision_store, name, bytes, length, false);
     (void)close(revision_fd);
     return result;
 }

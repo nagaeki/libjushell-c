@@ -41,6 +41,25 @@ static const jushell_node_desc empty_root_schema = {
     NULL,
 };
 
+static unsigned string_node_validations;
+
+static jushell_status
+observe_string_node(
+    void *context,
+    const jushell_path *path,
+    const jushell_value *previous,
+    const jushell_value *proposed,
+    jushell_result *result)
+{
+    (void)context;
+    (void)path;
+    (void)previous;
+    (void)proposed;
+    (void)result;
+    ++string_node_validations;
+    return JUSHELL_STATUS_OK;
+}
+
 static const jushell_node_desc string_children[] = {
     {
         JUSHELL_ABI_VERSION,
@@ -56,7 +75,7 @@ static const jushell_node_desc string_children[] = {
         JUSHELL_LEAF_STRING,
         NULL,
         0,
-        NULL,
+        observe_string_node,
         NULL,
         NULL,
         NULL,
@@ -243,8 +262,8 @@ failing_apply(
     jushell_path_destroy(description);
     ++observation->apply_calls;
     jushell_result_fail(
-        result, JUSHELL_STATUS_APPLY_FAILED, "consumer apply failed");
-    return JUSHELL_STATUS_APPLY_FAILED;
+        result, JUSHELL_STATUS_INVALID_VALUE, "consumer apply failed");
+    return JUSHELL_STATUS_INVALID_VALUE;
 }
 
 static jushell_status
@@ -700,6 +719,22 @@ path_exists(const char *path)
     return lstat(path, &metadata) == 0;
 }
 
+static bool
+write_file(const char *path, const void *bytes, size_t length)
+{
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    bool written = false;
+
+    if (file < 0) {
+        return false;
+    }
+    written = write(file, bytes, length) == (ssize_t)length;
+    if (close(file) != 0) {
+        written = false;
+    }
+    return written;
+}
+
 static char *
 read_file(const char *path, size_t *length)
 {
@@ -1098,6 +1133,7 @@ test_successful_commit_publishes_revision_and_reopens(void)
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     jushell_result_destroy(result);
 
+    string_node_validations = 0;
     result = jushell_commit_context_commit(context);
     CHECK(result != NULL);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
@@ -1111,6 +1147,7 @@ test_successful_commit_publishes_revision_and_reopens(void)
     CHECK(observation.apply_saw_committed_as_empty);
     CHECK(observation.apply_saw_unpublished_state);
     CHECK(observation.apply_saw_prepared_pending);
+    CHECK(string_node_validations > 0);
     CHECK(observation.finalize_saw_published_state);
     CHECK(observation.finalized_revision == 1);
     CHECK(jushell_commit_context_current_revision(context) == 1);
@@ -1260,6 +1297,127 @@ test_revision_ids_are_monotonic_and_record_parent(void)
     CHECK(context != NULL);
     CHECK(jushell_commit_context_current_revision(context) == 2);
     CHECK(!jushell_commit_context_is_dirty(context));
+    jushell_result_destroy(result);
+    jushell_commit_context_close(context);
+    remove_state_directory(parent, state_directory);
+}
+
+static void
+test_commit_does_not_overwrite_existing_revision(void)
+{
+    static const char sentinel[] = "existing revision";
+    char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
+    char state_directory[1024];
+    char revisions_path[1024];
+    char revision_path[1024];
+    char current_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    jushell_commit_context *context;
+    jushell_result *result = NULL;
+    jushell_path *description;
+    char *revision_document;
+    size_t revision_length = 0;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        revisions_path, sizeof(revisions_path), "%s/revisions", state_directory);
+    (void)snprintf(
+        revision_path,
+        sizeof(revision_path),
+        "%s/revisions/00000000000000000001.json",
+        state_directory);
+    (void)snprintf(
+        current_path, sizeof(current_path), "%s/current.json", state_directory);
+    memset(&config, 0, sizeof(config));
+    config.abi_version = JUSHELL_ABI_VERSION;
+    config.struct_size = sizeof(config);
+    config.state_directory = state_directory;
+    config.schema = &empty_root_schema;
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    CHECK(mkdir(revisions_path, 0700) == 0);
+    CHECK(write_file(revision_path, sentinel, sizeof(sentinel) - 1));
+    description = jushell_path_create("/", 1, &result);
+    result = jushell_commit_context_edit(context, description);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+
+    result = jushell_commit_context_commit(context);
+    CHECK(result != NULL);
+    CHECK(jushell_result_status(result) != JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_current_revision(context) == 0);
+    CHECK(jushell_commit_context_is_dirty(context));
+    CHECK(!path_exists(current_path));
+    revision_document = read_file(revision_path, &revision_length);
+    CHECK(revision_document != NULL);
+    if (revision_document != NULL) {
+        CHECK(revision_length == sizeof(sentinel) - 1);
+        CHECK(memcmp(revision_document, sentinel, revision_length) == 0);
+    }
+    free(revision_document);
+
+    jushell_path_destroy(description);
+    jushell_result_destroy(result);
+    jushell_commit_context_close(context);
+    remove_state_directory(parent, state_directory);
+}
+
+static void
+test_pending_commit_blocks_candidate_mutation(void)
+{
+    static const char pending_document[] = "{\"format_version\":1}";
+    char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
+    char state_directory[1024];
+    char pending_path[1024];
+    char candidate_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    jushell_commit_context *context;
+    jushell_result *result = NULL;
+    jushell_path *description;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        pending_path, sizeof(pending_path), "%s/pending.json", state_directory);
+    (void)snprintf(
+        candidate_path,
+        sizeof(candidate_path),
+        "%s/candidate.json",
+        state_directory);
+    memset(&config, 0, sizeof(config));
+    config.abi_version = JUSHELL_ABI_VERSION;
+    config.struct_size = sizeof(config);
+    config.state_directory = state_directory;
+    config.schema = &string_root_schema;
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    CHECK(write_file(
+        pending_path, pending_document, sizeof(pending_document) - 1));
+    description = jushell_path_create(
+        "/description", strlen("/description"), &result);
+    result = jushell_commit_context_set_text(
+        context, description, "blocked", strlen("blocked"));
+    CHECK(result != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_RECOVERY_REQUIRED);
+    CHECK(!jushell_commit_context_is_dirty(context));
+    CHECK(!path_exists(candidate_path));
+
+    jushell_path_destroy(description);
     jushell_result_destroy(result);
     jushell_commit_context_close(context);
     remove_state_directory(parent, state_directory);
@@ -1900,6 +2058,8 @@ main(void)
     test_apply_failure_keeps_candidate_dirty_and_publishes_nothing();
     test_successful_commit_publishes_revision_and_reopens();
     test_revision_ids_are_monotonic_and_record_parent();
+    test_commit_does_not_overwrite_existing_revision();
+    test_pending_commit_blocks_candidate_mutation();
     test_accepted_mutation_persists_and_reopens();
     test_failed_mutation_leaves_memory_and_document_unchanged();
     test_named_list_identity_validator_rejects_new_item();
