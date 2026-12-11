@@ -8,12 +8,13 @@ revision, commit, and recovery workflow around it.
 
 ## Project status
 
-This is an early-stage implementation. The result, schema, tree, state, and
-commit components are available under `<jushell/...>`. The Commit Context owns
-the durable editable Candidate and publishes successful Commits as immutable
-Revisions and Committed Configuration, with bounded Revision History,
-rollback, and discard. Pending-commit recovery, rendering, and the interactive
-shell remain future work described in [`SPEC.md`](SPEC.md).
+This is an early-stage implementation. The result, schema, tree, state,
+revision, and commit components are available under `<jushell/...>`. The
+Revision component owns persisted Revision envelopes and bounded History. The
+Commit Context owns the durable editable Candidate and publishes successful
+Commits as immutable Revisions and Committed Configuration, with rollback and
+discard. Pending-commit recovery, rendering, and the interactive shell remain
+future work described in [`SPEC.md`](SPEC.md).
 
 ## Current capabilities
 
@@ -52,9 +53,10 @@ headers are:
 | --- | --- |
 | `<jushell/result.h>` | Statuses, messages, paths, and warnings |
 | `<jushell/schema.h>` | Schema descriptors and validation |
-| `<jushell/tree.h>` | Paths, values, and configuration trees |
+| `<jushell/tree.h>` | Paths, values, configuration trees, and canonical JSON |
 | `<jushell/state.h>` | State Directory, writer lock, atomic documents, and Revision files |
-| `<jushell/commit.h>` | Durable Candidate lifecycle, history, rollback, and safe mutations |
+| `<jushell/revision.h>` | Revision envelopes, History, retention, checksums, and lookup |
+| `<jushell/commit.h>` | Durable Candidate lifecycle, publication, rollback, discard, and safe mutations |
 
 See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
 object, map, list, enum, and validator schema, and

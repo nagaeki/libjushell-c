@@ -129,11 +129,32 @@ jushell_tree_child_name_at(
     const jushell_path *path,
     size_t index);
 
+/*
+ * Canonical JSON uses schema order for objects, bytewise-sorted map keys, and
+ * stored list order. The returned JSON is NUL-terminated; length excludes the
+ * terminator. Deserialization rejects documents that do not conform to schema.
+ */
+JUSHELL_PUBLIC char *
+jushell_tree_to_json(
+    const jushell_tree *tree,
+    size_t *length,
+    jushell_result **result);
+
+JUSHELL_PUBLIC jushell_tree *
+jushell_tree_from_json(
+    const jushell_node_desc *schema,
+    const char *bytes,
+    size_t length,
+    jushell_result **result);
+
 JUSHELL_PUBLIC void
 jushell_tree_destroy(jushell_tree *tree);
 
 #if defined(JUSHELL_TREE_IMPLEMENTATION) || \
     defined(JUSHELL_IMPLEMENTATION)
+#include <errno.h>
+#include <json-c/json.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1639,6 +1660,588 @@ jushell_tree_child_name_at(
         --index;
     }
     return NULL;
+}
+
+typedef struct jushell_tree_json_path_builder {
+    char **segments;
+    size_t count;
+    size_t capacity;
+} jushell_tree_json_path_builder;
+
+static bool
+jushell_tree_json_path_append(
+    jushell_tree_json_path_builder *builder,
+    const char *segment)
+{
+    if (builder->count == builder->capacity) {
+        size_t next_capacity =
+            builder->capacity == 0 ? 8 : builder->capacity * 2;
+        char **next = realloc(
+            builder->segments, next_capacity * sizeof(*next));
+        if (next == NULL) {
+            return false;
+        }
+        builder->segments = next;
+        builder->capacity = next_capacity;
+    }
+    builder->segments[builder->count] = (char *)segment;
+    ++builder->count;
+    return true;
+}
+
+static jushell_path *
+jushell_tree_json_path_current(
+    const jushell_tree_json_path_builder *builder,
+    jushell_result **result)
+{
+    return jushell_path_from_segments(
+        (const char *const *)builder->segments,
+        builder->count,
+        result);
+}
+
+static json_object *
+jushell_tree_value_json(const jushell_value *value)
+{
+    if (value == NULL) {
+        return NULL;
+    }
+    switch (jushell_value_type(value)) {
+    case JUSHELL_LEAF_STRING:
+    case JUSHELL_LEAF_ENUM: {
+        size_t length = 0;
+        const char *text = jushell_value_as_string(value, &length);
+        return text != NULL && length <= INT_MAX
+                   ? json_object_new_string_len(text, (int)length)
+                   : NULL;
+    }
+    case JUSHELL_LEAF_INT64:
+        return json_object_new_int64(jushell_value_as_int64(value));
+    case JUSHELL_LEAF_UINT64:
+        return json_object_new_uint64(jushell_value_as_uint64(value));
+    case JUSHELL_LEAF_DOUBLE:
+        return json_object_new_double(jushell_value_as_double(value));
+    case JUSHELL_LEAF_BOOL:
+        return json_object_new_boolean(jushell_value_as_bool(value));
+    default:
+        return NULL;
+    }
+}
+
+static json_object *
+jushell_tree_node_json(
+    const jushell_tree *tree,
+    jushell_tree_json_path_builder *path_builder,
+    jushell_result **result)
+{
+    jushell_path *path = NULL;
+    jushell_result *query_result = NULL;
+    jushell_node_kind kind;
+    json_object *container;
+    size_t index = 0;
+    const char *child_name;
+
+    path = jushell_tree_json_path_current(path_builder, &query_result);
+    if (path == NULL) {
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        return NULL;
+    }
+    kind = jushell_tree_kind_at(tree, path, &query_result);
+    if (kind == 0) {
+        jushell_path_destroy(path);
+        if (result != NULL) {
+            *result = query_result;
+        } else {
+            jushell_result_destroy(query_result);
+        }
+        return NULL;
+    }
+    jushell_result_destroy(query_result);
+    if (kind == JUSHELL_NODE_LEAF) {
+        const jushell_value *value =
+            jushell_tree_get(tree, path, &query_result);
+        json_object *serialized;
+
+        jushell_path_destroy(path);
+        if (value == NULL) {
+            if (result != NULL) {
+                *result = query_result;
+            } else {
+                jushell_result_destroy(query_result);
+            }
+            return NULL;
+        }
+        jushell_result_destroy(query_result);
+        serialized = jushell_tree_value_json(value);
+        if (serialized == NULL && result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR,
+                "configuration value could not be serialized");
+        }
+        return serialized;
+    }
+    container =
+        kind == JUSHELL_NODE_LIST
+            ? json_object_new_array()
+            : json_object_new_object();
+    if (container == NULL) {
+        jushell_path_destroy(path);
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    while ((child_name = jushell_tree_child_name_at(
+                tree, path, index)) != NULL) {
+        json_object *child;
+        if (!jushell_tree_json_path_append(path_builder, child_name)) {
+            json_object_put(container);
+            jushell_path_destroy(path);
+            if (result != NULL) {
+                *result = jushell_result_new(
+                    JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+            }
+            return NULL;
+        }
+        child = jushell_tree_node_json(tree, path_builder, result);
+        --path_builder->count;
+        if (child == NULL) {
+            json_object_put(container);
+            jushell_path_destroy(path);
+            return NULL;
+        }
+        if (kind == JUSHELL_NODE_LIST) {
+            if (json_object_array_add(container, child) != 0) {
+                json_object_put(child);
+                json_object_put(container);
+                jushell_path_destroy(path);
+                if (result != NULL) {
+                    *result = jushell_result_new(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                return NULL;
+            }
+        } else {
+            json_object_object_add(container, child_name, child);
+        }
+        ++index;
+    }
+    jushell_path_destroy(path);
+    return container;
+}
+
+static json_object *
+jushell_tree_json_object(
+    const jushell_tree *tree,
+    jushell_result **result)
+{
+    jushell_tree_json_path_builder path_builder = {NULL, 0, 0};
+    json_object *configuration =
+        jushell_tree_node_json(tree, &path_builder, result);
+
+    free(path_builder.segments);
+    return configuration;
+}
+
+static bool
+jushell_tree_json_has_type(json_object *object, json_type expected)
+{
+    return object != NULL && json_object_get_type(object) == expected;
+}
+
+static bool
+jushell_tree_json_string(
+    json_object *object,
+    const char **text,
+    size_t *length)
+{
+    if (!jushell_tree_json_has_type(object, json_type_string)) {
+        return false;
+    }
+    *text = json_object_get_string(object);
+    *length = (size_t)json_object_get_string_len(object);
+    return *text != NULL;
+}
+
+static jushell_value *
+jushell_tree_value_from_json(
+    const jushell_node_desc *schema,
+    json_object *object)
+{
+    switch (schema->leaf_type) {
+    case JUSHELL_LEAF_STRING: {
+        const char *text;
+        size_t length;
+        if (!jushell_tree_json_string(object, &text, &length)) {
+            return NULL;
+        }
+        return jushell_value_string(text, length, NULL);
+    }
+    case JUSHELL_LEAF_ENUM: {
+        const char *text;
+        size_t length;
+        if (!jushell_tree_json_string(object, &text, &length)) {
+            return NULL;
+        }
+        return jushell_value_enum(text, length, NULL);
+    }
+    case JUSHELL_LEAF_INT64:
+        if (!jushell_tree_json_has_type(object, json_type_int)) {
+            return NULL;
+        }
+        return jushell_value_int64(
+            json_object_get_int64(object), NULL);
+    case JUSHELL_LEAF_UINT64:
+        if (!jushell_tree_json_has_type(object, json_type_int)) {
+            return NULL;
+        }
+        return jushell_value_uint64(
+            json_object_get_uint64(object), NULL);
+    case JUSHELL_LEAF_DOUBLE: {
+        double value;
+        if (!jushell_tree_json_has_type(object, json_type_double) &&
+            !jushell_tree_json_has_type(object, json_type_int)) {
+            return NULL;
+        }
+        value = json_object_get_double(object);
+        if (!isfinite(value)) {
+            return NULL;
+        }
+        return jushell_value_double(value, NULL);
+    }
+    case JUSHELL_LEAF_BOOL:
+        if (!jushell_tree_json_has_type(object, json_type_boolean)) {
+            return NULL;
+        }
+        return jushell_value_bool(
+            json_object_get_boolean(object), NULL);
+    default:
+        return NULL;
+    }
+}
+
+static bool
+jushell_tree_json_restore(
+    jushell_tree *tree,
+    const jushell_node_desc *schema,
+    json_object *object,
+    jushell_tree_json_path_builder *path_builder,
+    jushell_result **result)
+{
+    if (schema->kind == JUSHELL_NODE_LEAF) {
+        jushell_path *path;
+        jushell_value *value =
+            jushell_tree_value_from_json(schema, object);
+        jushell_result *mutation;
+
+        if (value == NULL) {
+            if (result != NULL) {
+                *result = jushell_result_new(
+                    JUSHELL_STATUS_STATE_CORRUPT,
+                    "configuration leaf has the wrong value type");
+            }
+            return false;
+        }
+        path = jushell_tree_json_path_current(path_builder, result);
+        if (path == NULL) {
+            jushell_value_destroy(value);
+            return false;
+        }
+        mutation = jushell_tree_set(tree, path, value);
+        jushell_path_destroy(path);
+        jushell_value_destroy(value);
+        if (jushell_result_status(mutation) != JUSHELL_STATUS_OK) {
+            jushell_result_destroy(mutation);
+            if (result != NULL) {
+                *result = jushell_result_new(
+                    JUSHELL_STATUS_STATE_CORRUPT,
+                    "configuration leaf could not be restored");
+            }
+            return false;
+        }
+        jushell_result_destroy(mutation);
+        return true;
+    }
+
+    {
+        jushell_path *path =
+            jushell_tree_json_path_current(path_builder, result);
+        jushell_result *mutation;
+
+        if (path == NULL) {
+            return false;
+        }
+        if (path_builder->count != 0) {
+            mutation = jushell_tree_edit(tree, path);
+            if (jushell_result_status(mutation) != JUSHELL_STATUS_OK) {
+                jushell_result_destroy(mutation);
+                jushell_path_destroy(path);
+                if (result != NULL) {
+                    *result = jushell_result_new(
+                        JUSHELL_STATUS_STATE_CORRUPT,
+                        "configuration container could not be restored");
+                }
+                return false;
+            }
+            jushell_result_destroy(mutation);
+        }
+        jushell_path_destroy(path);
+    }
+
+    if (schema->kind == JUSHELL_NODE_LIST) {
+        size_t item_count;
+        if (!jushell_tree_json_has_type(object, json_type_array)) {
+            if (result != NULL) {
+                *result = jushell_result_new(
+                    JUSHELL_STATUS_STATE_CORRUPT,
+                    "configuration list is not an array");
+            }
+            return false;
+        }
+        item_count = json_object_array_length(object);
+        for (size_t i = 0; i < item_count; ++i) {
+            json_object *item = json_object_array_get_idx(object, i);
+            json_object *identity_object;
+            const char *identity;
+            size_t identity_length;
+
+            if (!jushell_tree_json_has_type(item, json_type_object) ||
+                !json_object_object_get_ex(
+                    item,
+                    schema->identity_leaf,
+                    &identity_object) ||
+                !jushell_tree_json_string(
+                    identity_object,
+                    &identity,
+                    &identity_length) ||
+                identity_length == 0 ||
+                memchr(identity, '\0', identity_length) != NULL) {
+                if (result != NULL) {
+                    *result = jushell_result_new(
+                        JUSHELL_STATUS_STATE_CORRUPT,
+                        "configuration list item has no valid identity");
+                }
+                return false;
+            }
+            if (!jushell_tree_json_path_append(path_builder, identity)) {
+                if (result != NULL) {
+                    *result = jushell_result_new(
+                        JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+                }
+                return false;
+            }
+            {
+                jushell_path *item_path = jushell_path_from_segments(
+                    (const char *const *)path_builder->segments,
+                    path_builder->count,
+                    result);
+                bool duplicate;
+                if (item_path == NULL) {
+                    return false;
+                }
+                duplicate = jushell_tree_contains(tree, item_path);
+                jushell_path_destroy(item_path);
+                if (duplicate) {
+                    if (result != NULL) {
+                        *result = jushell_result_new(
+                            JUSHELL_STATUS_STATE_CORRUPT,
+                            "configuration list identity is duplicated");
+                    }
+                    return false;
+                }
+            }
+            if (!jushell_tree_json_restore(
+                    tree,
+                    schema->list_item,
+                    item,
+                    path_builder,
+                    result)) {
+                return false;
+            }
+            --path_builder->count;
+        }
+        return true;
+    }
+
+    if (!jushell_tree_json_has_type(object, json_type_object)) {
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "configuration container is not an object");
+        }
+        return false;
+    }
+
+    {
+        json_object_object_foreach(object, key, child) {
+            const jushell_node_desc *child_schema =
+                schema->kind == JUSHELL_NODE_OBJECT
+                    ? jushell_schema_child_named(schema, key)
+                    : schema->dynamic_child;
+
+            if (child_schema == NULL ||
+                !jushell_tree_json_path_append(path_builder, key)) {
+                if (result != NULL) {
+                    *result = jushell_result_new(
+                        JUSHELL_STATUS_STATE_CORRUPT,
+                        "configuration contains an unknown field");
+                }
+                return false;
+            }
+            if (!jushell_tree_json_restore(
+                    tree,
+                    child_schema,
+                    child,
+                    path_builder,
+                    result)) {
+                return false;
+            }
+            --path_builder->count;
+        }
+    }
+    return true;
+}
+
+char *
+jushell_tree_to_json(
+    const jushell_tree *tree,
+    size_t *length,
+    jushell_result **result)
+{
+    json_object *configuration;
+    const char *serialized;
+    size_t serialized_length;
+    char *copy;
+
+    if (result != NULL) {
+        *result = NULL;
+    }
+    if (length != NULL) {
+        *length = 0;
+    }
+    if (tree == NULL) {
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INVALID_VALUE,
+                "configuration tree is required");
+        }
+        return NULL;
+    }
+    configuration = jushell_tree_json_object(tree, result);
+    if (configuration == NULL) {
+        return NULL;
+    }
+    serialized = json_object_to_json_string_ext(
+        configuration, JSON_C_TO_STRING_PLAIN);
+    if (serialized == NULL) {
+        json_object_put(configuration);
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR,
+                "configuration JSON formatting failed");
+        }
+        return NULL;
+    }
+    serialized_length = strlen(serialized);
+    copy = malloc(serialized_length + 1);
+    if (copy == NULL) {
+        json_object_put(configuration);
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    memcpy(copy, serialized, serialized_length + 1);
+    json_object_put(configuration);
+    if (length != NULL) {
+        *length = serialized_length;
+    }
+    return copy;
+}
+
+jushell_tree *
+jushell_tree_from_json(
+    const jushell_node_desc *schema,
+    const char *bytes,
+    size_t length,
+    jushell_result **result)
+{
+    char *terminated;
+    json_tokener *tokener;
+    json_object *parsed;
+    enum json_tokener_error parse_error;
+    jushell_tree_json_path_builder path_builder = {NULL, 0, 0};
+    jushell_tree *tree;
+
+    if (result != NULL) {
+        *result = NULL;
+    }
+    if (schema == NULL || bytes == NULL || length > INT_MAX ||
+        memchr(bytes, '\0', length) != NULL) {
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INVALID_VALUE,
+                "configuration JSON arguments are invalid");
+        }
+        return NULL;
+    }
+    terminated = malloc(length + 1);
+    if (terminated == NULL) {
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    memcpy(terminated, bytes, length);
+    terminated[length] = '\0';
+    tokener = json_tokener_new();
+    if (tokener == NULL) {
+        free(terminated);
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return NULL;
+    }
+    parsed = json_tokener_parse_ex(tokener, terminated, (int)length);
+    parse_error = json_tokener_get_error(tokener);
+    if (parse_error != json_tokener_success ||
+        json_tokener_get_parse_end(tokener) != length ||
+        !jushell_tree_json_has_type(parsed, json_type_object)) {
+        json_tokener_free(tokener);
+        json_object_put(parsed);
+        free(terminated);
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "configuration JSON is malformed");
+        }
+        return NULL;
+    }
+    json_tokener_free(tokener);
+    free(terminated);
+    tree = jushell_tree_create(schema, result);
+    if (tree == NULL) {
+        json_object_put(parsed);
+        return NULL;
+    }
+    if (!jushell_tree_json_restore(
+            tree, schema, parsed, &path_builder, result)) {
+        free(path_builder.segments);
+        jushell_tree_destroy(tree);
+        json_object_put(parsed);
+        return NULL;
+    }
+    free(path_builder.segments);
+    json_object_put(parsed);
+    return tree;
 }
 
 void

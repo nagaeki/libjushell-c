@@ -71,6 +71,33 @@ target_link_libraries(
         json-c::json-c
 )
 
+add_library(
+    jushell_revision_header_compile
+    OBJECT
+    tests/revision_header_compile.c
+)
+target_include_directories(
+    jushell_revision_header_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(
+    jushell_revision_header_compile
+    PRIVATE
+        json-c::json-c
+)
+
+add_library(
+    jushell_revision_declaration_compile
+    OBJECT
+    tests/revision_declaration_compile.c
+)
+target_include_directories(
+    jushell_revision_declaration_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
 add_executable(jushell_umbrella_compile tests/umbrella_compile.c)
 target_link_libraries(jushell_umbrella_compile PRIVATE jushell::jushell)
 add_test(NAME jushell_umbrella_compile COMMAND jushell_umbrella_compile)

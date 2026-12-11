@@ -13,6 +13,7 @@
 #include <jushell/schema.h>
 #include <jushell/tree.h>
 #include <jushell/state.h>
+#include <jushell/revision.h>
 #include <jushell/commit.h>
 
 #endif

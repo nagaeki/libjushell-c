@@ -1,4 +1,5 @@
 #include <jushell/commit.h>
+#include <jushell/revision.h>
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -669,6 +670,94 @@ test_retention_cleanup_failure_warns_without_reversing_commit(void)
     remove_state_directory(parent, state_directory);
 }
 
+static void
+test_revision_component_reads_and_prunes_independently(void)
+{
+    char parent_template[] = "/tmp/jushell-revision-test-XXXXXX";
+    char state_directory[1024];
+    char first_revision_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    jushell_commit_context *context;
+    jushell_state_store *store;
+    jushell_revision_history *history;
+    jushell_tree *current;
+    jushell_tree *previous;
+    jushell_result *result = NULL;
+    uint64_t current_id = 0;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        first_revision_path,
+        sizeof(first_revision_path),
+        "%s/revisions/00000000000000000001.json",
+        state_directory);
+    configure(&config, state_directory, "{}");
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    CHECK(commit_description(context, "one"));
+    CHECK(commit_description(context, "two"));
+    jushell_commit_context_close(context);
+
+    result = NULL;
+    store = jushell_state_store_open(state_directory, &result);
+    CHECK(store != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    if (store == NULL) {
+        remove_state_directory(parent, state_directory);
+        return;
+    }
+
+    result = NULL;
+    current = jushell_revision_load_current(
+        store, &history_root_schema, &current_id, &result);
+    CHECK(current != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(current_id == 2);
+    CHECK(description_equals(current, "two"));
+    jushell_result_destroy(result);
+
+    result = NULL;
+    history = jushell_revision_history_load(store, current_id, &result);
+    CHECK(history != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_revision_history_count(history) == 2);
+    CHECK(jushell_revision_history_contains(history, 2));
+    CHECK(jushell_revision_history_contains(history, 1));
+    jushell_result_destroy(result);
+
+    result = NULL;
+    previous = jushell_revision_load(
+        store,
+        &history_root_schema,
+        current,
+        current_id,
+        1,
+        &result);
+    CHECK(previous != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(description_equals(previous, "one"));
+    jushell_result_destroy(result);
+
+    result = jushell_revision_history_prune(history, store, 1);
+    CHECK(result == NULL);
+    CHECK(!path_exists(first_revision_path));
+
+    jushell_tree_destroy(previous);
+    jushell_revision_history_destroy(history);
+    jushell_tree_destroy(current);
+    jushell_state_store_close(store);
+    remove_state_directory(parent, state_directory);
+}
+
 int
 main(void)
 {
@@ -679,6 +768,7 @@ main(void)
     test_rollback_rejects_pruned_revision_without_changing_candidate();
     test_discard_restores_and_persists_clean_candidate();
     test_retention_cleanup_failure_warns_without_reversing_commit();
+    test_revision_component_reads_and_prunes_independently();
     if (failures != 0) {
         fprintf(stderr, "%d history check(s) failed\n", failures);
         return 1;
