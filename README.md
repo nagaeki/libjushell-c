@@ -11,8 +11,9 @@ revision, commit, and recovery workflow around it.
 This is an early-stage implementation. The result, schema, tree, state, and
 commit components are available under `<jushell/...>`. The Commit Context owns
 the durable editable Candidate and publishes successful Commits as immutable
-Revisions and Committed Configuration. Pending-commit recovery, rendering, and
-the interactive shell remain future work described in [`SPEC.md`](SPEC.md).
+Revisions and Committed Configuration, with bounded Revision History,
+rollback, and discard. Pending-commit recovery, rendering, and the interactive
+shell remain future work described in [`SPEC.md`](SPEC.md).
 
 ## Current capabilities
 
@@ -36,6 +37,11 @@ the interactive shell remain future work described in [`SPEC.md`](SPEC.md).
   Configuration snapshots.
 - Monotonic Revision publication with parent metadata and canonical
   configuration checksums.
+- Newest-first Revision History with host metadata, current-Revision marking,
+  bounded retention, and cleanup warnings that do not reverse successful
+  Commits.
+- Relative and absolute rollback into a persisted dirty Candidate, plus discard
+  that restores and persists a clean Candidate across reopen.
 - Commit-owned writer-lock ownership and read-only Candidate and Committed
   Configuration handles.
 
@@ -47,8 +53,8 @@ headers are:
 | `<jushell/result.h>` | Statuses, messages, paths, and warnings |
 | `<jushell/schema.h>` | Schema descriptors and validation |
 | `<jushell/tree.h>` | Paths, values, and configuration trees |
-| `<jushell/state.h>` | State Directory, writer lock, and atomic documents |
-| `<jushell/commit.h>` | Durable Candidate lifecycle and safe mutations |
+| `<jushell/state.h>` | State Directory, writer lock, atomic documents, and Revision files |
+| `<jushell/commit.h>` | Durable Candidate lifecycle, history, rollback, and safe mutations |
 
 See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
 object, map, list, enum, and validator schema, and

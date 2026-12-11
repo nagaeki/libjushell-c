@@ -51,6 +51,10 @@ add_executable(jushell_commit_tests tests/test_commit.c)
 target_link_libraries(jushell_commit_tests PRIVATE jushell::jushell)
 add_test(NAME jushell_commit_tests COMMAND jushell_commit_tests)
 
+add_executable(jushell_history_tests tests/test_history.c)
+target_link_libraries(jushell_history_tests PRIVATE jushell::jushell)
+add_test(NAME jushell_history_tests COMMAND jushell_history_tests)
+
 add_library(
     jushell_commit_header_compile
     OBJECT

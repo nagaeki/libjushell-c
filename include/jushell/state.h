@@ -36,6 +36,16 @@ jushell_state_store_read_document(
     jushell_result **result);
 
 /*
+ * Reads an immutable Revision document by ID. A missing Revision returns
+ * JUSHELL_STATUS_REVISION_NOT_FOUND.
+ */
+JUSHELL_PUBLIC jushell_state_document *
+jushell_state_store_read_revision(
+    const jushell_state_store *store,
+    uint64_t revision_id,
+    jushell_result **result);
+
+/*
  * Returns true when an entry exists. Callers should still use read_document
  * to reject directories, symlinks, and other non-regular files.
  */
@@ -67,6 +77,11 @@ jushell_state_store_write_revision(
     uint64_t revision_id,
     const void *bytes,
     size_t length);
+
+JUSHELL_PUBLIC jushell_result *
+jushell_state_store_remove_revision(
+    jushell_state_store *store,
+    uint64_t revision_id);
 
 JUSHELL_PUBLIC const char *
 jushell_state_document_bytes(
@@ -306,6 +321,82 @@ read_error:
             JUSHELL_STATUS_IO_ERROR, "state document could not be read");
     }
     return NULL;
+}
+
+jushell_state_document *
+jushell_state_store_read_revision(
+    const jushell_state_store *store,
+    uint64_t revision_id,
+    jushell_result **result)
+{
+    char name[32];
+    struct stat metadata;
+    jushell_state_store revision_store;
+    jushell_state_document *document;
+    int revision_fd;
+    int name_length;
+
+    if (result != NULL) {
+        *result = NULL;
+    }
+    if (store == NULL || revision_id == 0) {
+        if (result != NULL) {
+            *result = jushell_state_result(
+                JUSHELL_STATUS_INVALID_VALUE,
+                "revision document arguments are invalid");
+        }
+        return NULL;
+    }
+    revision_fd = openat(
+        store->directory_fd,
+        "revisions",
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (revision_fd < 0) {
+        if (result != NULL) {
+            *result = jushell_state_result(
+                errno == ENOENT
+                    ? JUSHELL_STATUS_REVISION_NOT_FOUND
+                    : JUSHELL_STATUS_IO_ERROR,
+                errno == ENOENT
+                    ? "revision was not found"
+                    : "revision directory could not be opened");
+        }
+        return NULL;
+    }
+    name_length = snprintf(
+        name, sizeof(name), "%020llu.json", (unsigned long long)revision_id);
+    if (name_length < 0 || (size_t)name_length >= sizeof(name)) {
+        (void)close(revision_fd);
+        if (result != NULL) {
+            *result = jushell_state_result(
+                JUSHELL_STATUS_INTERNAL_ERROR,
+                "revision document name could not be formed");
+        }
+        return NULL;
+    }
+    if (fstatat(revision_fd, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved_errno = errno;
+
+        (void)close(revision_fd);
+        if (result != NULL) {
+            *result = jushell_state_result(
+                saved_errno == ENOENT
+                    ? JUSHELL_STATUS_REVISION_NOT_FOUND
+                    : JUSHELL_STATUS_IO_ERROR,
+                saved_errno == ENOENT
+                    ? "revision was not found"
+                    : "revision document could not be inspected");
+        }
+        return NULL;
+    }
+
+    memset(&revision_store, 0, sizeof(revision_store));
+    revision_store.directory_fd = revision_fd;
+    revision_store.lock_fd = -1;
+    document = jushell_state_store_read_document(
+        &revision_store, name, result);
+    (void)close(revision_fd);
+    return document;
 }
 
 bool
@@ -589,6 +680,77 @@ jushell_state_store_write_revision(
         &revision_store, name, bytes, length, false);
     (void)close(revision_fd);
     return result;
+}
+
+jushell_result *
+jushell_state_store_remove_revision(
+    jushell_state_store *store,
+    uint64_t revision_id)
+{
+    char name[32];
+    struct stat metadata;
+    int revision_fd;
+    int name_length;
+
+    if (store == NULL || revision_id == 0) {
+        return jushell_state_result(
+            JUSHELL_STATUS_INVALID_VALUE,
+            "revision document removal arguments are invalid");
+    }
+    revision_fd = openat(
+        store->directory_fd,
+        "revisions",
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (revision_fd < 0) {
+        return jushell_state_result(
+            errno == ENOENT
+                ? JUSHELL_STATUS_OK
+                : JUSHELL_STATUS_IO_ERROR,
+            errno == ENOENT
+                ? "revision directory is absent"
+                : "revision directory could not be opened");
+    }
+    name_length = snprintf(
+        name, sizeof(name), "%020llu.json", (unsigned long long)revision_id);
+    if (name_length < 0 || (size_t)name_length >= sizeof(name)) {
+        (void)close(revision_fd);
+        return jushell_state_result(
+            JUSHELL_STATUS_INTERNAL_ERROR,
+            "revision document name could not be formed");
+    }
+    if (fstatat(revision_fd, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0) {
+        int saved_errno = errno;
+
+        (void)close(revision_fd);
+        return jushell_state_result(
+            saved_errno == ENOENT
+                ? JUSHELL_STATUS_OK
+                : JUSHELL_STATUS_IO_ERROR,
+            saved_errno == ENOENT
+                ? "revision document is already absent"
+                : "revision document could not be inspected");
+    }
+    if (S_ISLNK(metadata.st_mode) || !S_ISREG(metadata.st_mode)) {
+        (void)close(revision_fd);
+        return jushell_state_result(
+            JUSHELL_STATUS_IO_ERROR,
+            "revision document is not removable");
+    }
+    if (unlinkat(revision_fd, name, 0) != 0) {
+        (void)close(revision_fd);
+        return jushell_state_result(
+            JUSHELL_STATUS_IO_ERROR,
+            "revision document could not be removed");
+    }
+    if (jushell_state_sync_fd(revision_fd) != 0) {
+        (void)close(revision_fd);
+        return jushell_state_result(
+            JUSHELL_STATUS_IO_ERROR,
+            "revision directory could not be synced");
+    }
+    (void)close(revision_fd);
+    return jushell_state_result(
+        JUSHELL_STATUS_OK, "revision document removed");
 }
 
 jushell_result *

@@ -10,6 +10,7 @@
 
 typedef struct jushell_commit_context jushell_commit_context;
 typedef struct jushell_commit_config jushell_commit_config;
+typedef struct jushell_history_entry jushell_history_entry;
 typedef struct jushell_pending_commit jushell_pending_commit;
 
 typedef enum jushell_recovery_decision {
@@ -95,12 +96,72 @@ jushell_commit_context_current_revision(
     const jushell_commit_context *commit);
 
 /*
+ * Revision History is newest first and includes the current Revision.
+ * Returned entries remain valid until the next mutation, recovery, or close.
+ */
+JUSHELL_PUBLIC size_t
+jushell_commit_context_history_count(
+    const jushell_commit_context *commit);
+
+JUSHELL_PUBLIC const jushell_history_entry *
+jushell_commit_context_history_entry(
+    const jushell_commit_context *commit,
+    size_t index);
+
+JUSHELL_PUBLIC uint64_t
+jushell_history_entry_revision_id(
+    const jushell_history_entry *entry);
+
+JUSHELL_PUBLIC uint64_t
+jushell_history_entry_parent_id(
+    const jushell_history_entry *entry);
+
+JUSHELL_PUBLIC const char *
+jushell_history_entry_committed_at(
+    const jushell_history_entry *entry);
+
+JUSHELL_PUBLIC const char *
+jushell_history_entry_checksum(
+    const jushell_history_entry *entry);
+
+JUSHELL_PUBLIC const char *
+jushell_history_entry_metadata(
+    const jushell_history_entry *entry,
+    size_t *length);
+
+JUSHELL_PUBLIC bool
+jushell_history_entry_is_current(
+    const jushell_history_entry *entry);
+
+/*
  * A successful commit validates and applies a dirty Candidate, then durably
  * publishes a new Revision and Committed Configuration. A clean Candidate
  * returns JUSHELL_STATUS_NO_CHANGES without invoking apply.
  */
 JUSHELL_PUBLIC jushell_result *
 jushell_commit_context_commit(jushell_commit_context *commit);
+
+/*
+ * Relative rollback uses Revision History indexes where zero selects the
+ * current Revision. Absolute rollback selects a retained Revision by ID.
+ * Both replace and persist the Candidate as dirty.
+ */
+JUSHELL_PUBLIC jushell_result *
+jushell_commit_context_rollback(
+    jushell_commit_context *commit,
+    size_t relative);
+
+JUSHELL_PUBLIC jushell_result *
+jushell_commit_context_rollback_to(
+    jushell_commit_context *commit,
+    uint64_t revision_id);
+
+/*
+ * Discard replaces the Candidate with Committed Configuration, persists it,
+ * and marks it clean.
+ */
+JUSHELL_PUBLIC jushell_result *
+jushell_commit_context_discard(jushell_commit_context *commit);
 
 /*
  * Commit-owned mutations validate and persist a complete Candidate before it
@@ -159,6 +220,18 @@ struct jushell_commit_context {
     char *host_metadata;
     size_t host_metadata_length;
     bool dirty;
+    jushell_history_entry *history;
+    size_t history_count;
+};
+
+struct jushell_history_entry {
+    uint64_t revision_id;
+    uint64_t parent_id;
+    char *committed_at;
+    char *checksum;
+    char *metadata;
+    size_t metadata_length;
+    bool current;
 };
 
 static jushell_result *
@@ -1394,31 +1467,17 @@ jushell_commit_json_to_tree(
 }
 
 static json_object *
-jushell_commit_read_json_document(
-    jushell_commit_context *commit,
-    const char *name,
+jushell_commit_parse_json_document(
+    jushell_state_document *document,
     jushell_result **result)
 {
-    jushell_state_document *document;
     const char *bytes;
     size_t length;
     char *terminated;
     json_tokener *tokener;
     json_object *parsed;
     enum json_tokener_error parse_error;
-    jushell_result *read_result = NULL;
 
-    document = jushell_state_store_read_document(
-        commit->store, name, &read_result);
-    if (document == NULL) {
-        if (result != NULL) {
-            *result = read_result;
-        } else {
-            jushell_result_destroy(read_result);
-        }
-        return NULL;
-    }
-    jushell_result_destroy(read_result);
     bytes = jushell_state_document_bytes(document, &length);
     if (bytes == NULL || length > INT_MAX ||
         memchr(bytes, '\0', length) != NULL) {
@@ -1471,6 +1530,61 @@ jushell_commit_read_json_document(
     return parsed;
 }
 
+static json_object *
+jushell_commit_read_json_document(
+    jushell_commit_context *commit,
+    const char *name,
+    jushell_result **result)
+{
+    jushell_result *read_result = NULL;
+    jushell_state_document *document = jushell_state_store_read_document(
+        commit->store, name, &read_result);
+
+    if (document == NULL) {
+        if (result != NULL) {
+            *result = read_result;
+        } else {
+            jushell_result_destroy(read_result);
+        }
+        return NULL;
+    }
+    jushell_result_destroy(read_result);
+    return jushell_commit_parse_json_document(document, result);
+}
+
+static bool
+jushell_commit_trees_equal(
+    const jushell_tree *left,
+    const jushell_tree *right)
+{
+    jushell_result *left_result = NULL;
+    jushell_result *right_result = NULL;
+    json_object *left_json = jushell_commit_tree_json(left, &left_result);
+    json_object *right_json = jushell_commit_tree_json(right, &right_result);
+    const char *left_text;
+    const char *right_text;
+    bool equal;
+
+    if (left_json == NULL || right_json == NULL) {
+        jushell_result_destroy(left_result);
+        jushell_result_destroy(right_result);
+        json_object_put(left_json);
+        json_object_put(right_json);
+        return false;
+    }
+    jushell_result_destroy(left_result);
+    jushell_result_destroy(right_result);
+    left_text =
+        json_object_to_json_string_ext(left_json, JSON_C_TO_STRING_PLAIN);
+    right_text =
+        json_object_to_json_string_ext(right_json, JSON_C_TO_STRING_PLAIN);
+    equal = left_text != NULL && right_text != NULL &&
+            strcmp(left_text, right_text) == 0;
+    json_object_put(left_json);
+    json_object_put(right_json);
+    return equal;
+}
+
 static bool
 jushell_commit_checksum_is_valid(const char *checksum, size_t length)
 {
@@ -1484,6 +1598,358 @@ jushell_commit_checksum_is_valid(const char *checksum, size_t length)
         }
     }
     return true;
+}
+
+static char *
+jushell_commit_copy_text(const char *text, size_t length)
+{
+    char *copy = malloc(length + 1);
+
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+static void
+jushell_commit_history_clear(jushell_commit_context *commit)
+{
+    for (size_t i = 0; i < commit->history_count; ++i) {
+        free(commit->history[i].committed_at);
+        free(commit->history[i].checksum);
+        free(commit->history[i].metadata);
+    }
+    free(commit->history);
+    commit->history = NULL;
+    commit->history_count = 0;
+}
+
+static bool
+jushell_commit_history_append(
+    jushell_commit_context *commit,
+    json_object *document,
+    bool current,
+    jushell_result **result)
+{
+    json_object *format_version = NULL;
+    json_object *revision = NULL;
+    json_object *id = NULL;
+    json_object *parent = NULL;
+    json_object *committed_at = NULL;
+    json_object *checksum = NULL;
+    json_object *metadata = NULL;
+    const char *committed_at_text;
+    const char *checksum_text;
+    const char *metadata_text;
+    size_t committed_at_length = 0;
+    size_t checksum_length = 0;
+    uint64_t revision_id;
+    uint64_t parent_id = 0;
+    jushell_history_entry *entries;
+    jushell_history_entry *entry;
+
+    if (!json_object_object_get_ex(
+            document, "format_version", &format_version) ||
+        !jushell_commit_json_has_type(format_version, json_type_int) ||
+        json_object_get_int64(format_version) != 1 ||
+        !json_object_object_get_ex(document, "revision", &revision) ||
+        !jushell_commit_json_has_type(revision, json_type_object) ||
+        !json_object_object_get_ex(revision, "id", &id) ||
+        !jushell_commit_json_has_type(id, json_type_int) ||
+        json_object_get_int64(id) <= 0 ||
+        !json_object_object_get_ex(revision, "parent_id", &parent) ||
+        !json_object_object_get_ex(
+            revision, "committed_at", &committed_at) ||
+        !jushell_commit_json_string(
+            committed_at, &committed_at_text, &committed_at_length) ||
+        committed_at_length == 0 ||
+        !json_object_object_get_ex(
+            revision, "checksum", &checksum) ||
+        !jushell_commit_json_string(
+            checksum, &checksum_text, &checksum_length) ||
+        !jushell_commit_checksum_is_valid(checksum_text, checksum_length) ||
+        !json_object_object_get_ex(revision, "metadata", &metadata) ||
+        !jushell_commit_json_has_type(metadata, json_type_object)) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "revision history document is malformed");
+        }
+        return false;
+    }
+    if (json_object_get_type(parent) != json_type_null) {
+        if (!jushell_commit_json_has_type(parent, json_type_int) ||
+            json_object_get_int64(parent) <= 0) {
+            if (result != NULL) {
+                *result = jushell_commit_error(
+                    JUSHELL_STATUS_STATE_CORRUPT,
+                    "revision history parent is malformed");
+            }
+            return false;
+        }
+        parent_id = json_object_get_uint64(parent);
+    }
+    revision_id = json_object_get_uint64(id);
+    if (parent_id >= revision_id) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "revision history parent is invalid");
+        }
+        return false;
+    }
+    metadata_text =
+        json_object_to_json_string_ext(metadata, JSON_C_TO_STRING_PLAIN);
+    if (metadata_text == NULL) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "revision metadata is malformed");
+        }
+        return false;
+    }
+    entries = realloc(
+        commit->history,
+        (commit->history_count + 1) * sizeof(*commit->history));
+    if (entries == NULL) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return false;
+    }
+    commit->history = entries;
+    entry = &commit->history[commit->history_count];
+    memset(entry, 0, sizeof(*entry));
+    entry->revision_id = revision_id;
+    entry->parent_id = parent_id;
+    entry->current = current;
+    entry->committed_at = jushell_commit_copy_text(
+        committed_at_text, committed_at_length);
+    entry->checksum = jushell_commit_copy_text(
+        checksum_text, checksum_length);
+    entry->metadata_length = strlen(metadata_text);
+    entry->metadata = jushell_commit_copy_text(
+        metadata_text, entry->metadata_length);
+    if (entry->committed_at == NULL || entry->checksum == NULL ||
+        entry->metadata == NULL) {
+        free(entry->committed_at);
+        free(entry->checksum);
+        free(entry->metadata);
+        memset(entry, 0, sizeof(*entry));
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+        }
+        return false;
+    }
+    ++commit->history_count;
+    return true;
+}
+
+static bool
+jushell_commit_load_history(
+    jushell_commit_context *commit,
+    jushell_result **result)
+{
+    uint64_t revision_id;
+
+    jushell_commit_history_clear(commit);
+    if (commit->current_revision == 0) {
+        return true;
+    }
+    for (revision_id = commit->current_revision;
+         revision_id > 0;
+         --revision_id) {
+        json_object *document;
+
+        if (revision_id == commit->current_revision) {
+            document = jushell_commit_read_json_document(
+                commit, "current.json", result);
+        } else {
+            jushell_result *read_result = NULL;
+            jushell_state_document *state_document =
+                jushell_state_store_read_revision(
+                    commit->store, revision_id, &read_result);
+
+            if (state_document == NULL) {
+                if (jushell_result_status(read_result) ==
+                    JUSHELL_STATUS_REVISION_NOT_FOUND) {
+                    jushell_result_destroy(read_result);
+                    break;
+                }
+                if (result != NULL) {
+                    *result = read_result;
+                } else {
+                    jushell_result_destroy(read_result);
+                }
+                jushell_commit_history_clear(commit);
+                return false;
+            }
+            jushell_result_destroy(read_result);
+            document = jushell_commit_parse_json_document(
+                state_document, result);
+        }
+        if (document == NULL ||
+            !jushell_commit_history_append(
+                commit,
+                document,
+                revision_id == commit->current_revision,
+                result)) {
+            json_object_put(document);
+            jushell_commit_history_clear(commit);
+            return false;
+        }
+        json_object_put(document);
+    }
+    return true;
+}
+
+static jushell_result *
+jushell_commit_prune_history(jushell_commit_context *commit)
+{
+    size_t keep_prior_entries =
+        commit->retention_limit > 0 ? commit->retention_limit - 1 : 0;
+
+    for (size_t i = keep_prior_entries;
+         i < commit->history_count;
+         ++i) {
+        jushell_result *result = jushell_state_store_remove_revision(
+            commit->store, commit->history[i].revision_id);
+
+        if (jushell_result_status(result) != JUSHELL_STATUS_OK) {
+            return result;
+        }
+        jushell_result_destroy(result);
+    }
+    return NULL;
+}
+
+static jushell_tree *
+jushell_commit_load_revision_tree(
+    jushell_commit_context *commit,
+    uint64_t revision_id,
+    jushell_result **result)
+{
+    jushell_state_document *state_document;
+    json_object *document;
+    json_object *format_version = NULL;
+    json_object *revision = NULL;
+    json_object *id = NULL;
+    json_object *checksum = NULL;
+    json_object *configuration = NULL;
+    const char *checksum_text;
+    size_t checksum_length = 0;
+    char calculated_checksum[65];
+    jushell_commit_path_builder path_builder = {NULL, 0, 0};
+    jushell_tree *tree;
+    jushell_result *read_result = NULL;
+
+    if (revision_id == commit->current_revision) {
+        return jushell_tree_copy(commit->committed, result);
+    }
+    state_document = jushell_state_store_read_revision(
+        commit->store, revision_id, &read_result);
+    if (state_document == NULL) {
+        if (result != NULL) {
+            *result = read_result;
+        } else {
+            jushell_result_destroy(read_result);
+        }
+        return NULL;
+    }
+    jushell_result_destroy(read_result);
+    document = jushell_commit_parse_json_document(
+        state_document, result);
+    if (document == NULL) {
+        return NULL;
+    }
+    if (!json_object_object_get_ex(
+            document, "format_version", &format_version) ||
+        !jushell_commit_json_has_type(format_version, json_type_int) ||
+        json_object_get_int64(format_version) != 1 ||
+        !json_object_object_get_ex(document, "revision", &revision) ||
+        !jushell_commit_json_has_type(revision, json_type_object) ||
+        !json_object_object_get_ex(revision, "id", &id) ||
+        !jushell_commit_json_has_type(id, json_type_int) ||
+        json_object_get_uint64(id) != revision_id ||
+        !json_object_object_get_ex(
+            revision, "checksum", &checksum) ||
+        !jushell_commit_json_string(
+            checksum, &checksum_text, &checksum_length) ||
+        !jushell_commit_checksum_is_valid(
+            checksum_text, checksum_length) ||
+        !json_object_object_get_ex(
+            document, "configuration", &configuration) ||
+        !jushell_commit_json_has_type(configuration, json_type_object) ||
+        !jushell_commit_checksum(
+            configuration, calculated_checksum) ||
+        memcmp(checksum_text, calculated_checksum, 64) != 0) {
+        json_object_put(document);
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "rollback revision document is malformed");
+        }
+        return NULL;
+    }
+    tree = jushell_tree_create(commit->schema, result);
+    if (tree == NULL) {
+        json_object_put(document);
+        return NULL;
+    }
+    if (!jushell_commit_json_to_tree(
+            tree,
+            commit->schema,
+            configuration,
+            &path_builder,
+            result)) {
+        free(path_builder.segments);
+        jushell_tree_destroy(tree);
+        json_object_put(document);
+        return NULL;
+    }
+    free(path_builder.segments);
+    json_object_put(document);
+    return tree;
+}
+
+static jushell_result *
+jushell_commit_accept_rollback(
+    jushell_commit_context *commit,
+    jushell_tree *working,
+    uint64_t base_revision)
+{
+    jushell_result *serialization_result = NULL;
+    jushell_result *write_result;
+    char *document;
+    size_t length;
+
+    document = jushell_commit_candidate_json(
+        working,
+        base_revision,
+        &length,
+        &serialization_result);
+    if (document == NULL) {
+        jushell_tree_destroy(working);
+        return serialization_result;
+    }
+    write_result = jushell_state_store_write_document(
+        commit->store, "candidate.json", document, length);
+    free(document);
+    if (jushell_result_status(write_result) != JUSHELL_STATUS_OK) {
+        jushell_tree_destroy(working);
+        return write_result;
+    }
+    jushell_result_destroy(write_result);
+    jushell_tree_destroy(commit->candidate);
+    commit->candidate = working;
+    commit->candidate_base_revision = base_revision;
+    commit->dirty = true;
+    return jushell_commit_error(
+        JUSHELL_STATUS_OK, "revision loaded into candidate");
 }
 
 static bool
@@ -1809,7 +2275,9 @@ jushell_commit_load_candidate(
     json_object_put(envelope);
     jushell_tree_destroy(commit->candidate);
     commit->candidate = candidate;
-    commit->dirty = true;
+    commit->dirty =
+        commit->candidate_base_revision != commit->current_revision ||
+        !jushell_commit_trees_equal(commit->candidate, commit->committed);
     if (result != NULL) {
         *result = jushell_commit_error(
             JUSHELL_STATUS_OK, "commit context opened");
@@ -1917,6 +2385,10 @@ jushell_commit_context_open(
         jushell_commit_context_close(commit);
         return NULL;
     }
+    if (!jushell_commit_load_history(commit, result)) {
+        jushell_commit_context_close(commit);
+        return NULL;
+    }
     return commit;
 }
 
@@ -1952,6 +2424,76 @@ jushell_commit_context_current_revision(
     const jushell_commit_context *commit)
 {
     return commit == NULL ? 0 : commit->current_revision;
+}
+
+size_t
+jushell_commit_context_history_count(
+    const jushell_commit_context *commit)
+{
+    return commit == NULL ? 0 : commit->history_count;
+}
+
+const jushell_history_entry *
+jushell_commit_context_history_entry(
+    const jushell_commit_context *commit,
+    size_t index)
+{
+    if (commit == NULL || index >= commit->history_count) {
+        return NULL;
+    }
+    return &commit->history[index];
+}
+
+uint64_t
+jushell_history_entry_revision_id(
+    const jushell_history_entry *entry)
+{
+    return entry == NULL ? 0 : entry->revision_id;
+}
+
+uint64_t
+jushell_history_entry_parent_id(
+    const jushell_history_entry *entry)
+{
+    return entry == NULL ? 0 : entry->parent_id;
+}
+
+const char *
+jushell_history_entry_committed_at(
+    const jushell_history_entry *entry)
+{
+    return entry == NULL ? NULL : entry->committed_at;
+}
+
+const char *
+jushell_history_entry_checksum(
+    const jushell_history_entry *entry)
+{
+    return entry == NULL ? NULL : entry->checksum;
+}
+
+const char *
+jushell_history_entry_metadata(
+    const jushell_history_entry *entry,
+    size_t *length)
+{
+    if (entry == NULL) {
+        if (length != NULL) {
+            *length = 0;
+        }
+        return NULL;
+    }
+    if (length != NULL) {
+        *length = entry->metadata_length;
+    }
+    return entry->metadata;
+}
+
+bool
+jushell_history_entry_is_current(
+    const jushell_history_entry *entry)
+{
+    return entry != NULL && entry->current;
 }
 
 static jushell_result *
@@ -2635,21 +3177,167 @@ jushell_commit_context_commit(jushell_commit_context *commit)
         return cleanup_result;
     }
     jushell_result_destroy(cleanup_result);
-    cleanup_result =
-        jushell_state_store_cleanup_temporary_files(commit->store);
-    json_object_put(metadata);
-    json_object_put(configuration);
-    if (jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK) {
+
+    {
+        bool retention_failed = false;
+        bool history_failed = false;
+        bool temporary_cleanup_failed = false;
+
+        cleanup_result = jushell_commit_prune_history(commit);
+        if (cleanup_result != NULL) {
+            retention_failed =
+                jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK;
+            jushell_result_destroy(cleanup_result);
+        }
+        cleanup_result = NULL;
+        if (!jushell_commit_load_history(commit, &cleanup_result)) {
+            history_failed = true;
+            jushell_result_destroy(cleanup_result);
+        }
+        cleanup_result =
+            jushell_state_store_cleanup_temporary_files(commit->store);
+        temporary_cleanup_failed =
+            jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK;
+        jushell_result_destroy(cleanup_result);
+        json_object_put(metadata);
+        json_object_put(configuration);
+
         operation_result = jushell_commit_error(
             JUSHELL_STATUS_OK, "commit published");
-        (void)jushell_result_add_warning(
-            operation_result, "temporary state cleanup failed");
-        jushell_result_destroy(cleanup_result);
+        if (retention_failed) {
+            (void)jushell_result_add_warning(
+                operation_result, "revision retention cleanup failed");
+        }
+        if (history_failed) {
+            (void)jushell_result_add_warning(
+                operation_result, "revision history refresh failed");
+        }
+        if (temporary_cleanup_failed) {
+            (void)jushell_result_add_warning(
+                operation_result, "temporary state cleanup failed");
+        }
         return operation_result;
     }
-    jushell_result_destroy(cleanup_result);
+}
+
+jushell_result *
+jushell_commit_context_rollback(
+    jushell_commit_context *commit,
+    size_t relative)
+{
+    jushell_result *guard;
+    jushell_tree *working;
+    uint64_t revision_id;
+
+    if (commit == NULL) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INVALID_VALUE,
+            "commit context is required");
+    }
+    guard = jushell_commit_mutation_guard(commit);
+    if (guard != NULL) {
+        return guard;
+    }
+    if (relative >= commit->history_count) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_REVISION_NOT_FOUND,
+            "rollback revision was not found");
+    }
+    revision_id = commit->history[relative].revision_id;
+    working = jushell_commit_load_revision_tree(commit, revision_id, &guard);
+    if (working == NULL) {
+        return guard;
+    }
+    return jushell_commit_accept_rollback(
+        commit, working, revision_id);
+}
+
+jushell_result *
+jushell_commit_context_rollback_to(
+    jushell_commit_context *commit,
+    uint64_t revision_id)
+{
+    jushell_result *guard;
+    jushell_result *load_result = NULL;
+    jushell_tree *working;
+    bool retained = false;
+
+    if (commit == NULL || revision_id == 0) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INVALID_VALUE,
+            "commit context and revision ID are required");
+    }
+    guard = jushell_commit_mutation_guard(commit);
+    if (guard != NULL) {
+        return guard;
+    }
+    for (size_t i = 0; i < commit->history_count; ++i) {
+        if (commit->history[i].revision_id == revision_id) {
+            retained = true;
+            break;
+        }
+    }
+    if (!retained) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_REVISION_NOT_FOUND,
+            "rollback revision was not found");
+    }
+    working = jushell_commit_load_revision_tree(
+        commit, revision_id, &load_result);
+    if (working == NULL) {
+        return load_result;
+    }
+    return jushell_commit_accept_rollback(
+        commit, working, revision_id);
+}
+
+jushell_result *
+jushell_commit_context_discard(jushell_commit_context *commit)
+{
+    jushell_result *guard;
+    jushell_result *serialization_result = NULL;
+    jushell_result *write_result;
+    jushell_tree *working;
+    char *document;
+    size_t length;
+
+    if (commit == NULL) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INVALID_VALUE,
+            "commit context is required");
+    }
+    guard = jushell_commit_mutation_guard(commit);
+    if (guard != NULL) {
+        return guard;
+    }
+    working = jushell_tree_copy(commit->committed, NULL);
+    if (working == NULL) {
+        return jushell_commit_error(
+            JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
+    }
+    document = jushell_commit_candidate_json(
+        working,
+        commit->current_revision,
+        &length,
+        &serialization_result);
+    if (document == NULL) {
+        jushell_tree_destroy(working);
+        return serialization_result;
+    }
+    write_result = jushell_state_store_write_document(
+        commit->store, "candidate.json", document, length);
+    free(document);
+    if (jushell_result_status(write_result) != JUSHELL_STATUS_OK) {
+        jushell_tree_destroy(working);
+        return write_result;
+    }
+    jushell_result_destroy(write_result);
+    jushell_tree_destroy(commit->candidate);
+    commit->candidate = working;
+    commit->candidate_base_revision = commit->current_revision;
+    commit->dirty = false;
     return jushell_commit_error(
-        JUSHELL_STATUS_OK, "commit published");
+        JUSHELL_STATUS_OK, "candidate discarded");
 }
 
 static jushell_result *
@@ -2829,6 +3517,7 @@ jushell_commit_context_close(jushell_commit_context *commit)
     jushell_state_store_close(commit->store);
     jushell_tree_destroy(commit->candidate);
     jushell_tree_destroy(commit->committed);
+    jushell_commit_history_clear(commit);
     free(commit->host_metadata);
     free(commit);
 }
