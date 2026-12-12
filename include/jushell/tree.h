@@ -130,6 +130,16 @@ jushell_tree_child_name_at(
     size_t index);
 
 /*
+ * Returns the schema-owned identity leaf name for a named list. The pointer
+ * remains valid for the lifetime of the static Configuration Schema.
+ */
+JUSHELL_PUBLIC const char *
+jushell_tree_identity_leaf_at(
+    const jushell_tree *tree,
+    const jushell_path *path,
+    jushell_result **result);
+
+/*
  * Canonical JSON uses schema order for objects, bytewise-sorted map keys, and
  * stored list order. The returned JSON is NUL-terminated; length excludes the
  * terminator. Deserialization rejects documents that do not conform to schema.
@@ -1660,6 +1670,38 @@ jushell_tree_child_name_at(
         --index;
     }
     return NULL;
+}
+
+const char *
+jushell_tree_identity_leaf_at(
+    const jushell_tree *tree,
+    const jushell_path *path,
+    jushell_result **result)
+{
+    jushell_tree_node *node;
+
+    if (result != NULL) {
+        *result = NULL;
+    }
+    node = tree == NULL
+               ? NULL
+               : jushell_tree_resolve(tree->root, path);
+    if (node == NULL || node->schema->kind != JUSHELL_NODE_LIST ||
+        node->schema->identity_leaf == NULL) {
+        if (result != NULL) {
+            *result = jushell_result_new(
+                JUSHELL_STATUS_INVALID_PATH,
+                "path does not name a named list");
+            (void)jushell_result_set_path(
+                *result, path == NULL ? NULL : jushell_path_text(path));
+        }
+        return NULL;
+    }
+    if (result != NULL) {
+        *result = jushell_result_new(
+            JUSHELL_STATUS_OK, "named list identity found");
+    }
+    return node->schema->identity_leaf;
 }
 
 typedef struct jushell_tree_json_path_builder {

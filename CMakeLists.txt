@@ -55,6 +55,10 @@ add_executable(jushell_history_tests tests/test_history.c)
 target_link_libraries(jushell_history_tests PRIVATE jushell::jushell)
 add_test(NAME jushell_history_tests COMMAND jushell_history_tests)
 
+add_executable(jushell_render_tests tests/test_render.c)
+target_link_libraries(jushell_render_tests PRIVATE jushell::jushell)
+add_test(NAME jushell_render_tests COMMAND jushell_render_tests)
+
 add_library(
     jushell_commit_header_compile
     OBJECT
@@ -94,6 +98,28 @@ add_library(
 )
 target_include_directories(
     jushell_revision_declaration_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+add_library(
+    jushell_render_header_compile
+    OBJECT
+    tests/render_header_compile.c
+)
+target_include_directories(
+    jushell_render_header_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+add_library(
+    jushell_render_declaration_compile
+    OBJECT
+    tests/render_declaration_compile.c
+)
+target_include_directories(
+    jushell_render_declaration_compile
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )

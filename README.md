@@ -9,11 +9,13 @@ revision, commit, and recovery workflow around it.
 ## Project status
 
 This is an early-stage implementation. The result, schema, tree, state,
-revision, and commit components are available under `<jushell/...>`. The
+revision, commit, and render components are available under `<jushell/...>`. The
 Revision component owns persisted Revision envelopes and bounded History. The
 Commit Context owns the durable editable Candidate and publishes successful
 Commits as immutable Revisions and Committed Configuration, with rollback and
-discard. Pending-commit recovery, rendering, and the interactive shell remain
+discard. The default renderer produces hierarchy blocks, copyable set lines,
+Revision History, and structured diagnostics as caller-owned strings.
+Pending-commit recovery and the interactive shell remain
 future work described in [`SPEC.md`](SPEC.md).
 
 ## Current capabilities
@@ -45,6 +47,11 @@ future work described in [`SPEC.md`](SPEC.md).
   that restores and persists a clean Candidate across reopen.
 - Commit-owned writer-lock ownership and read-only Candidate and Committed
   Configuration handles.
+- Default hierarchy and copyable set-line rendering with canonical ordering,
+  subtree identity, JSON-style string escaping, and input-grammar-safe paths.
+- Newest-first Revision History rendering with current-Revision marking and
+  host metadata.
+- Structured result, path, and warning rendering without process-global streams.
 
 The public umbrella header is `<jushell/jushell.h>`. Its current component
 headers are:
@@ -57,6 +64,7 @@ headers are:
 | `<jushell/state.h>` | State Directory, writer lock, atomic documents, and Revision files |
 | `<jushell/revision.h>` | Revision envelopes, History, retention, checksums, and lookup |
 | `<jushell/commit.h>` | Durable Candidate lifecycle, publication, rollback, discard, and safe mutations |
+| `<jushell/render.h>` | Default Configuration Tree, History, and diagnostic rendering |
 
 See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
 object, map, list, enum, and validator schema, and

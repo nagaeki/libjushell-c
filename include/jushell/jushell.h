@@ -15,5 +15,6 @@
 #include <jushell/state.h>
 #include <jushell/revision.h>
 #include <jushell/commit.h>
+#include <jushell/render.h>
 
 #endif
