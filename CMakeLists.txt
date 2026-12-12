@@ -102,9 +102,8 @@ target_include_directories(
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-add_library(
+add_executable(
     jushell_render_header_compile
-    OBJECT
     tests/render_header_compile.c
 )
 target_include_directories(
@@ -116,6 +115,10 @@ target_link_libraries(
     jushell_render_header_compile
     PRIVATE
         json-c::json-c
+)
+add_test(
+    NAME jushell_render_header_compile
+    COMMAND jushell_render_header_compile
 )
 
 add_library(

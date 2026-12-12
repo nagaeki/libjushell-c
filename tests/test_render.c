@@ -451,13 +451,16 @@ set_uint64(jushell_tree *tree, const char *path_text, uint64_t number)
 }
 
 static bool
-set_string(jushell_tree *tree, const char *path_text, const char *text)
+set_string_length(
+    jushell_tree *tree,
+    const char *path_text,
+    const char *text,
+    size_t length)
 {
     jushell_result *result = NULL;
     jushell_path *path = jushell_path_create(
         path_text, strlen(path_text), &result);
-    jushell_value *value = jushell_value_string(
-        text, strlen(text), &result);
+    jushell_value *value = jushell_value_string(text, length, &result);
     bool set = false;
 
     CHECK(path != NULL);
@@ -471,6 +474,12 @@ set_string(jushell_tree *tree, const char *path_text, const char *text)
     jushell_value_destroy(value);
     jushell_path_destroy(path);
     return set;
+}
+
+static bool
+set_string(jushell_tree *tree, const char *path_text, const char *text)
+{
+    return set_string_length(tree, path_text, text, strlen(text));
 }
 
 static bool
@@ -732,6 +741,43 @@ test_unicode_and_escaped_strings_render_canonically(void)
 }
 
 static void
+test_set_lines_reject_embedded_nul(void)
+{
+    static const char value[] = {'a', '\0', 'b'};
+    static const char *expected_hierarchy =
+        "alpha {\n"
+        "    beta \"a\\u0000b\";\n"
+        "}\n";
+    jushell_result *result = NULL;
+    jushell_tree *tree = jushell_tree_create(&nested_root_schema, &result);
+    char *hierarchy;
+    char *set_lines;
+
+    CHECK(tree != NULL);
+    jushell_result_destroy(result);
+    result = NULL;
+    CHECK(set_string_length(tree, "/alpha/beta", value, sizeof(value)));
+
+    hierarchy = jushell_render_tree(
+        tree, NULL, JUSHELL_RENDER_HIERARCHY, NULL, &result);
+    CHECK(hierarchy != NULL);
+    CHECK(result == NULL);
+    if (hierarchy != NULL) {
+        CHECK(strcmp(hierarchy, expected_hierarchy) == 0);
+    }
+    result = NULL;
+    set_lines = jushell_render_tree(
+        tree, NULL, JUSHELL_RENDER_SET, NULL, &result);
+    CHECK(set_lines == NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
+    CHECK(strstr(jushell_result_message(result), "input grammar") != NULL);
+
+    jushell_result_destroy(result);
+    jushell_render_string_destroy(hierarchy);
+    jushell_tree_destroy(tree);
+}
+
+static void
 test_double_rendering_uses_canonical_decimal_point(void)
 {
     static const char *expected =
@@ -787,7 +833,9 @@ commit_description(
 static void
 test_history_marks_current_and_renders_metadata(void)
 {
-    static const char metadata[] = "{\"host\":\"edge\"}";
+    static const char metadata[] =
+        "{\"zones\":[\"core\"],\"host\":\"edge\","
+        "\"site\":{\"region\":\"tokyo\"}}";
     char parent_template[] = "/tmp/jushell-render-test-XXXXXX";
     char state_directory[1024];
     char *parent = mkdtemp(parent_template);
@@ -845,8 +893,10 @@ test_history_marks_current_and_renders_metadata(void)
                   rendered,
                   "* id=2 committed-at=",
                   strlen("* id=2 committed-at=")) == 0);
-        CHECK(strstr(rendered, " parent=1 metadata={\"host\":\"edge\"}\n") !=
-              NULL);
+        CHECK(strstr(
+                  rendered,
+                  " parent=1 metadata={\"host\":\"edge\","
+                  "\"site\":\"{...}\",\"zones\":\"[...]\"}\n") != NULL);
         second_line = strchr(rendered, '\n');
         CHECK(second_line != NULL);
         if (second_line != NULL) {
@@ -856,7 +906,8 @@ test_history_marks_current_and_renders_metadata(void)
                       strlen("  id=1 committed-at=")) == 0);
             CHECK(strstr(
                       second_line + 1,
-                      " parent=0 metadata={\"host\":\"edge\"}\n") != NULL);
+                      " parent=0 metadata={\"host\":\"edge\","
+                      "\"site\":\"{...}\",\"zones\":\"[...]\"}\n") != NULL);
         }
     }
 
@@ -908,6 +959,7 @@ main(void)
     test_set_lines_are_absolute_and_deterministic();
     test_subtree_rendering_preserves_absolute_set_identity();
     test_unicode_and_escaped_strings_render_canonically();
+    test_set_lines_reject_embedded_nul();
     test_double_rendering_uses_canonical_decimal_point();
     test_history_marks_current_and_renders_metadata();
     test_structured_result_renders_warnings_without_global_streams();

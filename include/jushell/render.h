@@ -24,7 +24,9 @@ jushell_render_tree(
 
 /*
  * Renders Revision History newest first. The current Revision is marked with
- * "* "; prior Revisions use two leading spaces.
+ * "* "; prior Revisions use two leading spaces. Host metadata is summarized
+ * to its top-level scalar fields; nested objects and arrays are abbreviated.
+ * The structured history API provides the full metadata.
  */
 JUSHELL_PUBLIC char *
 jushell_render_history(
@@ -51,6 +53,7 @@ jushell_render_string_destroy(char *text);
 #if defined(JUSHELL_RENDER_IMPLEMENTATION) || \
     defined(JUSHELL_IMPLEMENTATION)
 #include <json-c/json.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -203,6 +206,126 @@ jushell_render_append_json_string(
     return jushell_render_append_text(buffer, "\"");
 }
 
+static int
+jushell_render_metadata_key_compare(
+    const void *left,
+    const void *right)
+{
+    const char *const *left_key = left;
+    const char *const *right_key = right;
+
+    return strcmp(*left_key, *right_key);
+}
+
+static bool
+jushell_render_append_metadata_summary(
+    jushell_render_buffer *buffer,
+    const char *metadata,
+    size_t length,
+    jushell_result **result)
+{
+    json_tokener *tokener = NULL;
+    json_object *object = NULL;
+    char **keys = NULL;
+    char *copy = NULL;
+    size_t key_count;
+    size_t key_index = 0;
+    bool appended = false;
+
+    if (metadata == NULL || length > INT_MAX) {
+        goto done;
+    }
+    copy = malloc(length + 1);
+    if (copy == NULL) {
+        goto done;
+    }
+    memcpy(copy, metadata, length);
+    copy[length] = '\0';
+    tokener = json_tokener_new_ex(32);
+    if (tokener == NULL) {
+        goto done;
+    }
+    object = json_tokener_parse_ex(tokener, copy, (int)length);
+    if (object == NULL ||
+        json_tokener_get_error(tokener) != json_tokener_success ||
+        json_object_get_type(object) != json_type_object ||
+        json_tokener_get_parse_end(tokener) != length) {
+        goto done;
+    }
+    key_count = json_object_object_length(object);
+    keys = key_count == 0 ? NULL : calloc(key_count, sizeof(*keys));
+    if (key_count != 0 && keys == NULL) {
+        goto done;
+    }
+    json_object_object_foreach(object, key, value) {
+        (void)value;
+        keys[key_index++] = key;
+    }
+    if (key_index != key_count) {
+        goto done;
+    }
+    if (key_count > 1) {
+        qsort(
+            keys,
+            key_count,
+            sizeof(*keys),
+            jushell_render_metadata_key_compare);
+    }
+    if (!jushell_render_append_text(buffer, "{")) {
+        goto done;
+    }
+    for (size_t i = 0; i < key_count; ++i) {
+        json_object *value = NULL;
+        enum json_type type;
+        const char *serialized;
+
+        if (!json_object_object_get_ex(object, keys[i], &value) ||
+            value == NULL) {
+            goto done;
+        }
+        type = json_object_get_type(value);
+        if ((i != 0 && !jushell_render_append_text(buffer, ",")) ||
+            !jushell_render_append_json_string(
+                buffer, keys[i], strlen(keys[i])) ||
+            !jushell_render_append_text(buffer, ":")) {
+            goto done;
+        }
+        if (type == json_type_object) {
+            if (!jushell_render_append_text(buffer, "\"{...}\"")) {
+                goto done;
+            }
+        } else if (type == json_type_array) {
+            if (!jushell_render_append_text(buffer, "\"[...]\"")) {
+                goto done;
+            }
+        } else {
+            serialized = json_object_to_json_string_ext(
+                value, JSON_C_TO_STRING_PLAIN);
+            if (serialized == NULL ||
+                !jushell_render_append_text(buffer, serialized)) {
+                goto done;
+            }
+        }
+    }
+    appended = jushell_render_append_text(buffer, "}");
+
+done:
+    free(keys);
+    if (object != NULL) {
+        json_object_put(object);
+    }
+    if (tokener != NULL) {
+        json_tokener_free(tokener);
+    }
+    free(copy);
+    if (!appended && result != NULL) {
+        *result = jushell_result_create(
+            JUSHELL_STATUS_INTERNAL_ERROR,
+            "revision history metadata could not be summarized");
+    }
+    return appended;
+}
+
 static bool
 jushell_render_name_needs_quotes(const char *name)
 {
@@ -274,7 +397,7 @@ jushell_render_append_input_string(
     for (size_t i = 0; i < length; ++i) {
         unsigned char byte = (unsigned char)text[i];
 
-        if (byte == '\n' || byte == '\r') {
+        if (byte == '\0' || byte == '\n' || byte == '\r') {
             return false;
         }
     }
@@ -883,12 +1006,12 @@ jushell_render_history(
                    jushell_render_append_bytes(
                        &buffer, number, (size_t)written) &&
                    jushell_render_append_text(&buffer, " metadata=") &&
-                   jushell_render_append_bytes(
-                       &buffer, metadata, metadata_length) &&
+                   jushell_render_append_metadata_summary(
+                       &buffer, metadata, metadata_length, result) &&
                    jushell_render_append_text(&buffer, "\n");
         if (!appended) {
             free(buffer.bytes);
-            if (result != NULL) {
+            if (result != NULL && *result == NULL) {
                 *result = jushell_result_create(
                     JUSHELL_STATUS_INTERNAL_ERROR, "out of memory");
             }

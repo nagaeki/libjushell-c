@@ -50,7 +50,7 @@ future work described in [`SPEC.md`](SPEC.md).
 - Default hierarchy and copyable set-line rendering with canonical ordering,
   subtree identity, JSON-style string escaping, and input-grammar-safe paths.
 - Newest-first Revision History rendering with current-Revision marking and
-  host metadata.
+  compact host metadata summaries.
 - Structured result, path, and warning rendering without process-global streams.
 
 Rendering results are caller-owned strings released with
