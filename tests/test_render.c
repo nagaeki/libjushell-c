@@ -57,6 +57,25 @@ static const jushell_node_desc nested_children[] = {
         NULL,
         NULL,
     },
+    {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_node_desc),
+        "ratio",
+        JUSHELL_NODE_LEAF,
+        false,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        NULL,
+        JUSHELL_LEAF_DOUBLE,
+        NULL,
+        0,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+    },
 };
 
 static const jushell_node_desc nested_root_children[] = {
@@ -350,7 +369,7 @@ test_empty_root_hierarchy_is_an_empty_string(void)
     if (rendered != NULL) {
         CHECK(strcmp(rendered, "") == 0);
     }
-    free(rendered);
+    jushell_render_string_destroy(rendered);
 
     root_path = jushell_path_create("/", 1, &result);
     CHECK(root_path != NULL);
@@ -364,7 +383,7 @@ test_empty_root_hierarchy_is_an_empty_string(void)
         CHECK(strcmp(rendered, "") == 0);
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_path_destroy(root_path);
     jushell_tree_destroy(tree);
 }
@@ -403,7 +422,7 @@ test_nested_hierarchy_uses_schema_order(void)
         CHECK(strcmp(rendered, expected) == 0);
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_value_destroy(value);
     jushell_path_destroy(path);
     jushell_tree_destroy(tree);
@@ -454,6 +473,28 @@ set_string(jushell_tree *tree, const char *path_text, const char *text)
     return set;
 }
 
+static bool
+set_double(jushell_tree *tree, const char *path_text, double number)
+{
+    jushell_result *result = NULL;
+    jushell_path *path = jushell_path_create(
+        path_text, strlen(path_text), &result);
+    jushell_value *value = jushell_value_double(number, &result);
+    bool set = false;
+
+    CHECK(path != NULL);
+    CHECK(value != NULL);
+    if (path != NULL && value != NULL) {
+        result = jushell_tree_set(tree, path, value);
+        CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+        set = jushell_result_status(result) == JUSHELL_STATUS_OK;
+    }
+    jushell_result_destroy(result);
+    jushell_value_destroy(value);
+    jushell_path_destroy(path);
+    return set;
+}
+
 static void
 test_map_keys_render_in_bytewise_order(void)
 {
@@ -484,7 +525,7 @@ test_map_keys_render_in_bytewise_order(void)
         CHECK(strcmp(rendered, expected) == 0);
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_tree_destroy(tree);
 }
 
@@ -520,7 +561,7 @@ test_named_list_items_use_identity_names_in_stored_order(void)
         CHECK(strcmp(rendered, expected) == 0);
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_tree_destroy(tree);
 }
 
@@ -548,7 +589,7 @@ test_set_lines_are_absolute_and_deterministic(void)
         CHECK(strcmp(rendered, expected) == 0);
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_tree_destroy(tree);
 }
 
@@ -603,8 +644,8 @@ test_subtree_rendering_preserves_absolute_set_identity(void)
     if (set_lines != NULL) {
         CHECK(strcmp(set_lines, expected_set) == 0);
     }
-    free(set_lines);
-    free(hierarchy);
+    jushell_render_string_destroy(set_lines);
+    jushell_render_string_destroy(hierarchy);
 
     result = NULL;
     item_subtree = jushell_path_create(
@@ -629,8 +670,8 @@ test_subtree_rendering_preserves_absolute_set_identity(void)
         CHECK(strcmp(item_set_lines, expected_item_set) == 0);
     }
 
-    free(item_set_lines);
-    free(item_hierarchy);
+    jushell_render_string_destroy(item_set_lines);
+    jushell_render_string_destroy(item_hierarchy);
     jushell_path_destroy(item_subtree);
     jushell_path_destroy(subtree);
     jushell_tree_destroy(tree);
@@ -639,16 +680,17 @@ test_subtree_rendering_preserves_absolute_set_identity(void)
 static void
 test_unicode_and_escaped_strings_render_canonically(void)
 {
-    static const char value[] =
+    static const char escaped_value[] =
         "quote \" slash \\ line\n tab\t control \001 日本語";
+    static const char set_value[] =
+        "quote \" slash \\ tab\t 日本語";
     static const char *expected_hierarchy =
         "alpha {\n"
         "    beta \"quote \\\" slash \\\\ line\\n tab\\t "
         "control \\u0001 日本語\";\n"
         "}\n";
     static const char *expected_set =
-        "set alpha beta \"quote \\\" slash \\\\ line\\n tab\\t "
-        "control \\u0001 日本語\"\n";
+        "set alpha beta \"quote \\\" slash \\\\ tab\t 日本語\"\n";
     jushell_result *result = NULL;
     jushell_tree *tree = jushell_tree_create(&nested_root_schema, &result);
     char *hierarchy;
@@ -657,7 +699,7 @@ test_unicode_and_escaped_strings_render_canonically(void)
     CHECK(tree != NULL);
     jushell_result_destroy(result);
     result = NULL;
-    CHECK(set_string(tree, "/alpha/beta", value));
+    CHECK(set_string(tree, "/alpha/beta", escaped_value));
 
     hierarchy = jushell_render_tree(
         tree, NULL, JUSHELL_RENDER_HIERARCHY, NULL, &result);
@@ -669,14 +711,51 @@ test_unicode_and_escaped_strings_render_canonically(void)
     result = NULL;
     set_lines = jushell_render_tree(
         tree, NULL, JUSHELL_RENDER_SET, NULL, &result);
+    CHECK(set_lines == NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
+    CHECK(strstr(jushell_result_message(result), "input grammar") != NULL);
+    jushell_result_destroy(result);
+    result = NULL;
+
+    CHECK(set_string(tree, "/alpha/beta", set_value));
+    set_lines = jushell_render_tree(
+        tree, NULL, JUSHELL_RENDER_SET, NULL, &result);
     CHECK(set_lines != NULL);
     CHECK(result == NULL);
     if (set_lines != NULL) {
         CHECK(strcmp(set_lines, expected_set) == 0);
     }
 
-    free(set_lines);
-    free(hierarchy);
+    jushell_render_string_destroy(set_lines);
+    jushell_render_string_destroy(hierarchy);
+    jushell_tree_destroy(tree);
+}
+
+static void
+test_double_rendering_uses_canonical_decimal_point(void)
+{
+    static const char *expected =
+        "alpha {\n"
+        "    ratio 1.5;\n"
+        "}\n";
+    jushell_result *result = NULL;
+    jushell_tree *tree = jushell_tree_create(&nested_root_schema, &result);
+    char *rendered;
+
+    CHECK(tree != NULL);
+    jushell_result_destroy(result);
+    result = NULL;
+    CHECK(set_double(tree, "/alpha/ratio", 1.5));
+
+    rendered = jushell_render_tree(
+        tree, NULL, JUSHELL_RENDER_HIERARCHY, NULL, &result);
+    CHECK(rendered != NULL);
+    CHECK(result == NULL);
+    if (rendered != NULL) {
+        CHECK(strcmp(rendered, expected) == 0);
+    }
+
+    jushell_render_string_destroy(rendered);
     jushell_tree_destroy(tree);
 }
 
@@ -781,7 +860,7 @@ test_history_marks_current_and_renders_metadata(void)
         }
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_revision_history_destroy(history);
     jushell_tree_destroy(current);
     jushell_state_store_close(store);
@@ -815,7 +894,7 @@ test_structured_result_renders_warnings_without_global_streams(void)
         CHECK(strcmp(rendered, expected) == 0);
     }
 
-    free(rendered);
+    jushell_render_string_destroy(rendered);
     jushell_result_destroy(structured);
 }
 
@@ -829,6 +908,7 @@ main(void)
     test_set_lines_are_absolute_and_deterministic();
     test_subtree_rendering_preserves_absolute_set_identity();
     test_unicode_and_escaped_strings_render_canonically();
+    test_double_rendering_uses_canonical_decimal_point();
     test_history_marks_current_and_renders_metadata();
     test_structured_result_renders_warnings_without_global_streams();
     if (failures != 0) {

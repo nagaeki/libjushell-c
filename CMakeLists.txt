@@ -112,6 +112,11 @@ target_include_directories(
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_link_libraries(
+    jushell_render_header_compile
+    PRIVATE
+        json-c::json-c
+)
 
 add_library(
     jushell_render_declaration_compile

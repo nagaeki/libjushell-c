@@ -53,6 +53,9 @@ future work described in [`SPEC.md`](SPEC.md).
   host metadata.
 - Structured result, path, and warning rendering without process-global streams.
 
+Rendering results are caller-owned strings released with
+`jushell_render_string_destroy()`.
+
 The public umbrella header is `<jushell/jushell.h>`. Its current component
 headers are:
 

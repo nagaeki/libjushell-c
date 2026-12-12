@@ -10,8 +10,9 @@ typedef enum jushell_render_style {
 
 /*
  * Renders the Configuration Tree below root. A null root selects the tree
- * root. The returned string is owned by the caller; length excludes its NUL
- * terminator when supplied.
+ * root. The returned string must be released with
+ * jushell_render_string_destroy(); length excludes its NUL terminator when
+ * supplied.
  */
 JUSHELL_PUBLIC char *
 jushell_render_tree(
@@ -41,8 +42,15 @@ jushell_render_result(
     size_t *length,
     jushell_result **result);
 
+/*
+ * Releases any string returned by the rendering APIs in this header.
+ */
+JUSHELL_PUBLIC void
+jushell_render_string_destroy(char *text);
+
 #if defined(JUSHELL_RENDER_IMPLEMENTATION) || \
     defined(JUSHELL_IMPLEMENTATION)
+#include <json-c/json.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -258,6 +266,34 @@ jushell_render_append_token(
 }
 
 static bool
+jushell_render_append_input_string(
+    jushell_render_buffer *buffer,
+    const char *text,
+    size_t length)
+{
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char byte = (unsigned char)text[i];
+
+        if (byte == '\n' || byte == '\r') {
+            return false;
+        }
+    }
+    if (!jushell_render_append_text(buffer, "\"")) {
+        return false;
+    }
+    for (size_t i = 0; i < length; ++i) {
+        if ((text[i] == '"' || text[i] == '\\') &&
+            !jushell_render_append_text(buffer, "\\")) {
+            return false;
+        }
+        if (!jushell_render_append_bytes(buffer, &text[i], 1)) {
+            return false;
+        }
+    }
+    return jushell_render_append_text(buffer, "\"");
+}
+
+static bool
 jushell_render_append_value(
     jushell_render_buffer *buffer,
     const jushell_value *value)
@@ -291,12 +327,23 @@ jushell_render_append_value(
             (unsigned long long)jushell_value_as_uint64(value));
         break;
     case JUSHELL_LEAF_DOUBLE:
-        written = snprintf(
-            text,
-            sizeof(text),
-            "%.17g",
-            jushell_value_as_double(value));
-        break;
+        {
+            json_object *number =
+                json_object_new_double(jushell_value_as_double(value));
+            const char *serialized;
+            bool appended;
+
+            if (number == NULL) {
+                return false;
+            }
+            serialized = json_object_to_json_string_ext(
+                number, JSON_C_TO_STRING_PLAIN);
+            appended =
+                serialized != NULL &&
+                jushell_render_append_text(buffer, serialized);
+            json_object_put(number);
+            return appended;
+        }
     case JUSHELL_LEAF_BOOL:
         return jushell_render_append_text(
             buffer, jushell_value_as_bool(value) ? "true" : "false");
@@ -306,6 +353,29 @@ jushell_render_append_value(
     return written > 0 &&
            (size_t)written < sizeof(text) &&
            jushell_render_append_bytes(buffer, text, (size_t)written);
+}
+
+static bool
+jushell_render_append_set_value(
+    jushell_render_buffer *buffer,
+    const jushell_value *value)
+{
+    const char *string;
+    size_t length;
+
+    switch (jushell_value_type(value)) {
+    case JUSHELL_LEAF_STRING:
+        string = jushell_value_as_string(value, &length);
+        return string != NULL &&
+               jushell_render_append_input_string(buffer, string, length);
+    case JUSHELL_LEAF_ENUM:
+        string = jushell_value_as_string(value, &length);
+        return string != NULL &&
+               (memchr(string, '\0', length) == NULL) &&
+               jushell_render_append_token(buffer, string);
+    default:
+        return jushell_render_append_value(buffer, value);
+    }
 }
 
 static bool
@@ -332,14 +402,6 @@ jushell_render_path_push(
     return true;
 }
 
-static jushell_path *
-jushell_render_current_path(
-    const jushell_render_path *segments,
-    jushell_result **result)
-{
-    return jushell_path_from_segments(segments->segments, segments->count, result);
-}
-
 static bool
 jushell_render_hierarchy_node(
     const jushell_tree *tree,
@@ -347,11 +409,12 @@ jushell_render_hierarchy_node(
     const char *name,
     size_t depth,
     bool root,
-    const char *omitted_child_name,
+    const char *identity_leaf_name,
     jushell_render_buffer *buffer,
     jushell_result **result)
 {
-    jushell_path *path = jushell_render_current_path(segments, NULL);
+    jushell_path *path =
+        jushell_path_from_segments(segments->segments, segments->count, NULL);
     jushell_node_kind kind;
     jushell_result *query_result = NULL;
 
@@ -435,8 +498,8 @@ jushell_render_hierarchy_node(
         if (child_name == NULL) {
             break;
         }
-        if (omitted_child_name != NULL &&
-            strcmp(child_name, omitted_child_name) == 0) {
+        if (identity_leaf_name != NULL &&
+            strcmp(child_name, identity_leaf_name) == 0) {
             continue;
         }
         if (!jushell_render_path_push(segments, child_name)) {
@@ -479,11 +542,12 @@ static bool
 jushell_render_set_node(
     const jushell_tree *tree,
     jushell_render_path *segments,
-    const char *omitted_child_name,
+    const char *identity_leaf_name,
     jushell_render_buffer *buffer,
     jushell_result **result)
 {
-    jushell_path *path = jushell_render_current_path(segments, NULL);
+    jushell_path *path =
+        jushell_path_from_segments(segments->segments, segments->count, NULL);
     jushell_node_kind kind;
     jushell_result *query_result = NULL;
 
@@ -530,7 +594,7 @@ jushell_render_set_node(
         if (appended) {
             appended =
                 jushell_render_append_text(buffer, " ") &&
-                jushell_render_append_value(buffer, value);
+                jushell_render_append_set_value(buffer, value);
         }
         if (appended) {
             appended = jushell_render_append_text(buffer, "\n");
@@ -540,7 +604,8 @@ jushell_render_set_node(
         if (!appended && result != NULL) {
             *result = jushell_result_create(
                 JUSHELL_STATUS_INVALID_VALUE,
-                "a configuration path cannot be rendered in the input grammar");
+                "configuration path or value cannot be rendered "
+                "in the input grammar");
         }
         return appended;
     }
@@ -572,8 +637,8 @@ jushell_render_set_node(
             if (child_name == NULL) {
                 break;
             }
-            if (omitted_child_name != NULL &&
-                strcmp(child_name, omitted_child_name) == 0) {
+            if (identity_leaf_name != NULL &&
+                strcmp(child_name, identity_leaf_name) == 0) {
                 continue;
             }
             if (!jushell_render_path_push(segments, child_name)) {
@@ -601,6 +666,12 @@ jushell_render_set_node(
     return true;
 }
 
+void
+jushell_render_string_destroy(char *text)
+{
+    free(text);
+}
+
 char *
 jushell_render_tree(
     const jushell_tree *tree,
@@ -612,7 +683,7 @@ jushell_render_tree(
     jushell_render_buffer buffer = {NULL, 0, 0};
     jushell_render_path segments = {NULL, 0, 0};
     const char *name = NULL;
-    const char *omitted_child_name = NULL;
+    const char *identity_leaf_name = NULL;
     bool root_node;
     bool rendered;
 
@@ -676,9 +747,9 @@ jushell_render_tree(
         jushell_result_destroy(query_result);
         query_result = NULL;
         if (parent_kind == JUSHELL_NODE_LIST) {
-            omitted_child_name = jushell_tree_identity_leaf_at(
+            identity_leaf_name = jushell_tree_identity_leaf_at(
                 tree, parent, &query_result);
-            if (omitted_child_name == NULL ||
+            if (identity_leaf_name == NULL ||
                 jushell_result_status(query_result) != JUSHELL_STATUS_OK) {
                 if (result != NULL) {
                     *result = query_result;
@@ -700,12 +771,12 @@ jushell_render_tree(
             name,
             0,
             root_node,
-            omitted_child_name,
+            identity_leaf_name,
             &buffer,
             result);
     } else {
         rendered = jushell_render_set_node(
-            tree, &segments, omitted_child_name, &buffer, result);
+            tree, &segments, identity_leaf_name, &buffer, result);
     }
     free(segments.segments);
     if (!rendered) {
