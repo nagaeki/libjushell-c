@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int failures;
@@ -258,6 +259,111 @@ static bool write_to_observation(void *context, const char *bytes,
     return true;
 }
 
+struct shell_lifecycle_observation {
+    unsigned apply_calls;
+    unsigned finalize_calls;
+    unsigned recovery_calls;
+    bool fail_apply_once;
+    bool ambiguous_apply_once;
+    bool fail_finalize_once;
+};
+
+static jushell_status
+validate_lifecycle_candidate(void *context,
+                             const jushell_tree *candidate,
+                             const jushell_tree *committed,
+                             jushell_result *result) {
+    struct shell_lifecycle_observation *observation = context;
+    jushell_path *path;
+    const jushell_value *value;
+    bool invalid;
+
+    (void)committed;
+    path = jushell_path_create("/description", strlen("/description"), NULL);
+    value = path == NULL ? NULL : jushell_tree_get(candidate, path, NULL);
+    invalid =
+        value != NULL &&
+        strcmp(jushell_value_as_string(value, NULL), "invalid") == 0;
+    jushell_path_destroy(path);
+    if (invalid) {
+        observation->fail_apply_once = true;
+        jushell_result_fail(result, JUSHELL_STATUS_VALIDATION_FAILED,
+                            "description is invalid");
+        return JUSHELL_STATUS_VALIDATION_FAILED;
+    }
+    return JUSHELL_STATUS_OK;
+}
+
+static jushell_status
+apply_lifecycle_candidate(void *context, jushell_commit_context *commit,
+                          const jushell_tree *candidate,
+                          const jushell_tree *committed,
+                          jushell_result *result) {
+    struct shell_lifecycle_observation *observation = context;
+
+    (void)commit;
+    (void)candidate;
+    (void)committed;
+    ++observation->apply_calls;
+    if (observation->fail_apply_once) {
+        observation->fail_apply_once = false;
+        observation->fail_finalize_once = true;
+        jushell_result_fail(result, JUSHELL_STATUS_INVALID_VALUE,
+                            "consumer apply failed");
+        return JUSHELL_STATUS_INVALID_VALUE;
+    }
+    if (observation->ambiguous_apply_once) {
+        observation->ambiguous_apply_once = false;
+        jushell_result_fail(result, JUSHELL_STATUS_IO_ERROR,
+                            "consumer apply outcome is ambiguous");
+        return JUSHELL_STATUS_RECOVERY_REQUIRED;
+    }
+    return JUSHELL_STATUS_OK;
+}
+
+static jushell_status
+finalize_lifecycle_commit(void *context, jushell_commit_context *commit,
+                          uint64_t revision_id, jushell_result *result) {
+    struct shell_lifecycle_observation *observation = context;
+
+    (void)commit;
+    (void)revision_id;
+    ++observation->finalize_calls;
+    if (observation->fail_finalize_once) {
+        observation->fail_finalize_once = false;
+        jushell_result_fail(result, JUSHELL_STATUS_INVALID_VALUE,
+                            "consumer finalize failed");
+        return JUSHELL_STATUS_INVALID_VALUE;
+    }
+    return JUSHELL_STATUS_OK;
+}
+
+static jushell_status
+recover_lifecycle_commit(void *context, jushell_commit_context *commit,
+                         const jushell_pending_commit *pending,
+                         jushell_recovery_decision *decision,
+                         jushell_result *result) {
+    struct shell_lifecycle_observation *observation = context;
+    uint64_t prior = jushell_pending_commit_prior_revision(pending);
+    uint64_t proposed = jushell_pending_commit_proposed_revision(pending);
+
+    (void)commit;
+    (void)result;
+    ++observation->recovery_calls;
+    if (observation->recovery_calls == 1) {
+        CHECK(prior == 1);
+        CHECK(proposed == 2);
+        observation->ambiguous_apply_once = true;
+    } else {
+        CHECK(prior == 2);
+        CHECK(proposed == 3);
+    }
+    CHECK(jushell_pending_commit_prior_configuration(pending) != NULL);
+    CHECK(jushell_pending_commit_proposed_configuration(pending) != NULL);
+    *decision = JUSHELL_RECOVERY_ACCEPT_NEW;
+    return JUSHELL_STATUS_OK;
+}
+
 static char *render_tree_marker(void *context, const jushell_tree *tree,
                                 const jushell_path *root,
                                 jushell_render_style style, size_t *length,
@@ -348,6 +454,38 @@ static void remove_state_directory(const char *path) {
         (void)closedir(directory);
     }
     (void)rmdir(path);
+}
+
+static jushell_status
+open_commit_in_child(const jushell_commit_config *config) {
+    int pipe_fds[2];
+    pid_t child;
+    jushell_status status = JUSHELL_STATUS_INTERNAL_ERROR;
+
+    CHECK(pipe(pipe_fds) == 0);
+    child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        jushell_result *result = NULL;
+        jushell_commit_context *context;
+        int status_value;
+
+        (void)close(pipe_fds[0]);
+        context = jushell_commit_context_open(config, &result);
+        status_value =
+            context == NULL ? (int)jushell_result_status(result)
+                            : (int)JUSHELL_STATUS_OK;
+        jushell_commit_context_close(context);
+        jushell_result_destroy(result);
+        (void)write(pipe_fds[1], &status_value, sizeof(status_value));
+        (void)close(pipe_fds[1]);
+        _exit(0);
+    }
+    (void)close(pipe_fds[1]);
+    CHECK(read(pipe_fds[0], &status, sizeof(status)) == sizeof(status));
+    (void)close(pipe_fds[0]);
+    CHECK(waitpid(child, NULL, 0) == child);
+    return status;
 }
 
 static void test_engine_open_validates_config_and_starts_operational(void) {
@@ -1257,6 +1395,275 @@ static void test_commit_history_rollback_and_discard_use_commit_context(void) {
     (void)rmdir(parent);
 }
 
+static void test_shell_commit_and_revision_workflow_reopens(void) {
+    char parent_template[] = "/tmp/jushell-shell-test-XXXXXX";
+    char state_directory[1024];
+    char *parent = mkdtemp(parent_template);
+    static const char *const host_lines_before_recovery[] = {
+        "configure",
+        "set description one",
+        "commit",
+        "commit",
+        "set description invalid",
+        "commit",
+        "set description two",
+        "commit",
+        "commit",
+    };
+    static const char *const host_lines_after_recovery[] = {
+        "set description three",
+        "commit",
+        "set description blocked",
+        "show | display set",
+    };
+    jushell_commit_config commit_config;
+    jushell_engine_config engine_config;
+    struct shell_lifecycle_observation observation;
+    struct input_observation input;
+    struct output_observation output;
+    jushell_engine *engine;
+    jushell_commit_context *commit;
+    jushell_result *result = NULL;
+    jushell_path *description;
+    const jushell_value *value;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    memset(&observation, 0, sizeof(observation));
+    memset(&input, 0, sizeof(input));
+    input.lines = host_lines_before_recovery;
+    input.count =
+        sizeof(host_lines_before_recovery) /
+        sizeof(host_lines_before_recovery[0]);
+    memset(&output, 0, sizeof(output));
+    (void)snprintf(state_directory, sizeof(state_directory), "%s/state",
+                   parent);
+    memset(&commit_config, 0, sizeof(commit_config));
+    commit_config.abi_version = JUSHELL_ABI_VERSION;
+    commit_config.struct_size = sizeof(commit_config);
+    commit_config.state_directory = state_directory;
+    commit_config.schema = &shell_root_schema;
+    commit_config.candidate_validator = validate_lifecycle_candidate;
+    commit_config.candidate_validator_context = &observation;
+    commit_config.apply = apply_lifecycle_candidate;
+    commit_config.apply_context = &observation;
+    commit_config.finalize = finalize_lifecycle_commit;
+    commit_config.finalize_context = &observation;
+    commit_config.recovery = recover_lifecycle_commit;
+    commit_config.recovery_context = &observation;
+    memset(&engine_config, 0, sizeof(engine_config));
+    engine_config.abi_version = JUSHELL_ABI_VERSION;
+    engine_config.struct_size = sizeof(engine_config);
+    engine_config.commit = &commit_config;
+    engine_config.read_line = read_scripted_line;
+    engine_config.read_context = &input;
+    engine_config.write = write_to_observation;
+    engine_config.write_context = &output;
+
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    jushell_result_destroy(result);
+    result = jushell_engine_run(engine);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(input.index == input.count);
+    CHECK(jushell_engine_mode(engine) == JUSHELL_MODE_CONFIGURATION);
+    CHECK(strstr(output.bytes, "status: validation-failed") != NULL);
+    CHECK(strstr(output.bytes, "status: apply-failed") != NULL);
+    CHECK(strstr(output.bytes, "status: recovery-required") != NULL);
+    commit = jushell_engine_commit_context(engine);
+    CHECK(commit != NULL);
+    CHECK(jushell_commit_context_recovery_required(commit));
+    CHECK(observation.apply_calls == 3);
+    CHECK(observation.finalize_calls == 2);
+    CHECK(observation.recovery_calls == 0);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_recover(engine);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(!jushell_commit_context_recovery_required(commit));
+    CHECK(jushell_commit_context_current_revision(commit) == 2);
+    CHECK(observation.recovery_calls == 1);
+    jushell_result_destroy(result);
+
+    memset(&input, 0, sizeof(input));
+    input.lines = host_lines_after_recovery;
+    input.count =
+        sizeof(host_lines_after_recovery) /
+        sizeof(host_lines_after_recovery[0]);
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_run(engine);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(input.index == input.count);
+    CHECK(jushell_engine_mode(engine) == JUSHELL_MODE_CONFIGURATION);
+    CHECK(strstr(output.bytes, "status: recovery-required") != NULL);
+    CHECK(jushell_commit_context_recovery_required(commit));
+    CHECK(observation.apply_calls == 4);
+    CHECK(observation.finalize_calls == 2);
+    CHECK(observation.recovery_calls == 1);
+    description =
+        jushell_path_create("/description", strlen("/description"), NULL);
+    value = jushell_tree_get(jushell_commit_context_candidate(commit),
+                             description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "three") == 0);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_recover(engine);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(!jushell_commit_context_recovery_required(commit));
+    CHECK(jushell_commit_context_current_revision(commit) == 3);
+    CHECK(observation.recovery_calls == 2);
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(engine, "commit", strlen("commit"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_NO_CHANGES);
+    jushell_result_destroy(result);
+
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_execute_line(
+        engine, "show description | display set",
+        strlen("show description | display set"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(strcmp(output.bytes, "set description \"three\"\n") == 0);
+    jushell_result_destroy(result);
+
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_execute_line(
+        engine, "show /description", strlen("show /description"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(strcmp(output.bytes, "[edit /]\ndescription \"three\";\n") == 0);
+    jushell_result_destroy(result);
+
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_execute_line(engine, "show history",
+                                         strlen("show history"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(strstr(output.bytes, "* id=3 ") != NULL);
+    CHECK(strstr(output.bytes, "  id=2 ") != NULL);
+    CHECK(strstr(output.bytes, "  id=1 ") != NULL);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(engine, "rollback 2",
+                                         strlen("rollback 2"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_current_revision(commit) == 3);
+    CHECK(jushell_commit_context_is_dirty(commit));
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(commit), description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "one") == 0);
+    value = jushell_tree_get(
+        jushell_commit_context_committed(commit), description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "three") == 0);
+    jushell_result_destroy(result);
+
+    result =
+        jushell_engine_execute_line(engine, "discard", strlen("discard"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(!jushell_commit_context_is_dirty(commit));
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(commit), description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "three") == 0);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(engine, "rollback id 1",
+                                         strlen("rollback id 1"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_current_revision(commit) == 3);
+    CHECK(jushell_commit_context_is_dirty(commit));
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(commit), description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "one") == 0);
+    value = jushell_tree_get(
+        jushell_commit_context_committed(commit), description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "three") == 0);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(engine, "exit", strlen("exit"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_engine_mode(engine) == JUSHELL_MODE_OPERATIONAL);
+    CHECK(jushell_commit_context_is_dirty(commit));
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_execute_line(engine, "show | display set",
+                                         strlen("show | display set"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(strcmp(output.bytes, "set description \"three\"\n") == 0);
+    CHECK(jushell_commit_context_is_dirty(commit));
+    jushell_result_destroy(result);
+
+    result =
+        jushell_engine_execute_line(engine, "configure", strlen("configure"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(engine, "set description draft",
+                                         strlen("set description draft"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(engine, "exit", strlen("exit"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_engine_mode(engine) == JUSHELL_MODE_OPERATIONAL);
+    CHECK(jushell_commit_context_is_dirty(commit));
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(engine, "exit", strlen("exit"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_engine_is_finished(engine));
+    CHECK(jushell_commit_context_is_dirty(commit));
+    jushell_result_destroy(result);
+
+    CHECK(open_commit_in_child(&commit_config) ==
+          JUSHELL_STATUS_STATE_LOCKED);
+    jushell_engine_close(engine);
+    CHECK(open_commit_in_child(&commit_config) == JUSHELL_STATUS_OK);
+
+    result = NULL;
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    commit = jushell_engine_commit_context(engine);
+    CHECK(jushell_commit_context_current_revision(commit) == 3);
+    CHECK(jushell_commit_context_is_dirty(commit));
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(commit), description, NULL);
+    CHECK(value != NULL &&
+          strcmp(jushell_value_as_string(value, NULL), "draft") == 0);
+
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_execute_line(engine, "show | display set",
+                                         strlen("show | display set"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(strcmp(output.bytes, "set description \"three\"\n") == 0);
+    jushell_result_destroy(result);
+    result =
+        jushell_engine_execute_line(engine, "configure", strlen("configure"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    output.length = 0;
+    output.bytes[0] = '\0';
+    result = jushell_engine_execute_line(
+        engine, "show description | display set",
+        strlen("show description | display set"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(strcmp(output.bytes, "set description \"draft\"\n") == 0);
+    jushell_result_destroy(result);
+
+    jushell_path_destroy(description);
+    jushell_engine_close(engine);
+    remove_state_directory(state_directory);
+    (void)rmdir(parent);
+}
+
 int main(void) {
     test_engine_open_validates_config_and_starts_operational();
     test_line_tokenization_handles_quotes_escapes_and_adjacency();
@@ -1268,5 +1675,6 @@ int main(void) {
     test_batch_stops_at_first_failure_and_keeps_prior_edits();
     test_run_uses_host_lines_and_output_with_mode_prompts();
     test_commit_history_rollback_and_discard_use_commit_context();
+    test_shell_commit_and_revision_workflow_reopens();
     return failures == 0 ? 0 : 1;
 }

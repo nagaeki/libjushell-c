@@ -16,10 +16,10 @@ publishes successful Commits as immutable Revisions and Committed
 Configuration, with rollback and discard. Pending Commits journal each
 publication phase and block mutation until the consumer's Recovery Callback
 accepts the proposed state or restores the prior state. The Shell Engine adds
-host-driven parsing, modes, navigation, durable editing commands, batch
-execution, and an interactive loop around one Commit Context. The default
-renderer produces hierarchy blocks, copyable set lines, Revision History, and
-structured diagnostics as caller-owned strings.
+host-driven parsing, modes, navigation, durable editing, commit, history,
+rollback, discard, recovery, and reopen workflows around one Commit Context.
+The default renderer produces hierarchy blocks, copyable set lines, Revision
+History, and structured diagnostics as caller-owned strings.
 
 ## Current capabilities
 
