@@ -976,16 +976,25 @@ Revision or invoking apply.
 4. Atomically write `pending.json` with phase `prepared`, the prior revision,
    proposed revision metadata, Candidate contents, and host metadata.
 5. Invoke the apply callback with the Candidate and Committed Configuration.
-6. If apply returns failure, remove `pending.json`, retain the dirty Candidate,
-   and return a typed apply error.
-7. Atomically update `pending.json` to phase `applied`.
-8. Write the immutable revision file.
-9. Atomically publish `current.json`.
-10. Atomically clear the Candidate dirty state.
-11. Update the transaction phase to `published`.
-12. Invoke the optional finalize callback.
-13. Remove `pending.json`.
-14. Perform retention cleanup and return success, or a warning if cleanup fails.
+6. If apply returns a failure other than `JUSHELL_STATUS_RECOVERY_REQUIRED`,
+   remove `pending.json`, retain the dirty Candidate, and return
+   `JUSHELL_STATUS_APPLY_FAILED`.
+7. If apply returns `JUSHELL_STATUS_RECOVERY_REQUIRED`, retain the prepared
+   Pending Commit and return `JUSHELL_STATUS_RECOVERY_REQUIRED`.
+8. Atomically update `pending.json` to phase `applied`.
+9. Write the immutable revision file.
+10. Atomically publish `current.json`.
+11. Atomically clear the Candidate dirty state.
+12. Update the transaction phase to `published`.
+13. Invoke the optional finalize callback.
+14. Remove `pending.json`.
+15. Perform retention cleanup and return success, or a warning if cleanup fails.
+
+The Apply Callback returns `JUSHELL_STATUS_OK` only when all external effects
+completed successfully. It returns `JUSHELL_STATUS_RECOVERY_REQUIRED` when
+external effects may have begun but their outcome is ambiguous. Any other
+non-OK result asserts that no external effects occurred, so the Pending Commit
+can be removed and the dirty Candidate retried.
 
 If the process exits or a durable write fails after step 5 begins, a
 Pending Commit remains. The library never claims the operation succeeded when

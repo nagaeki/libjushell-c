@@ -183,6 +183,7 @@ struct commit_observation {
     bool apply_saw_committed_as_empty;
     bool apply_saw_unpublished_state;
     bool apply_saw_prepared_pending;
+    bool apply_recorded_external_effect;
     bool finalize_saw_published_state;
     bool fail_finalize;
     bool recovery_saw_prior_empty;
@@ -271,6 +272,28 @@ failing_apply(
     jushell_result_fail(
         result, JUSHELL_STATUS_INVALID_VALUE, "consumer apply failed");
     return JUSHELL_STATUS_INVALID_VALUE;
+}
+
+static jushell_status
+ambiguous_apply(
+    void *context,
+    jushell_commit_context *commit,
+    const jushell_tree *candidate,
+    const jushell_tree *committed,
+    jushell_result *result)
+{
+    struct commit_observation *observation = context;
+
+    (void)commit;
+    (void)candidate;
+    (void)committed;
+    ++observation->apply_calls;
+    observation->apply_recorded_external_effect = true;
+    jushell_result_fail(
+        result,
+        JUSHELL_STATUS_IO_ERROR,
+        "consumer apply outcome is ambiguous");
+    return JUSHELL_STATUS_RECOVERY_REQUIRED;
 }
 
 static jushell_status
@@ -1167,6 +1190,114 @@ test_apply_failure_keeps_candidate_dirty_and_publishes_nothing(void)
     CHECK(!path_exists(current_path));
     CHECK(!path_exists(pending_path));
     CHECK(!path_exists(revisions_path));
+
+    jushell_path_destroy(description);
+    jushell_result_destroy(result);
+    jushell_commit_context_close(context);
+    remove_state_directory(parent, state_directory);
+}
+
+static void
+test_ambiguous_apply_reopens_recovery_and_accepts_new(void)
+{
+    char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
+    char state_directory[1024];
+    char candidate_path[1024];
+    char current_path[1024];
+    char pending_path[1024];
+    char revisions_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    struct commit_observation observation = {
+        .recovery_decision = JUSHELL_RECOVERY_ACCEPT_NEW,
+    };
+    jushell_commit_context *context;
+    jushell_result *result = NULL;
+    jushell_path *description;
+    const jushell_value *stored;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        candidate_path,
+        sizeof(candidate_path),
+        "%s/candidate.json",
+        state_directory);
+    (void)snprintf(
+        current_path, sizeof(current_path), "%s/current.json", state_directory);
+    (void)snprintf(
+        pending_path, sizeof(pending_path), "%s/pending.json", state_directory);
+    (void)snprintf(
+        revisions_path, sizeof(revisions_path), "%s/revisions", state_directory);
+    observation.state_directory = state_directory;
+    memset(&config, 0, sizeof(config));
+    config.abi_version = JUSHELL_ABI_VERSION;
+    config.struct_size = sizeof(config);
+    config.state_directory = state_directory;
+    config.schema = &string_root_schema;
+    config.apply = ambiguous_apply;
+    config.apply_context = &observation;
+    config.recovery = recover_commit;
+    config.recovery_context = &observation;
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    description = jushell_path_create(
+        "/description", strlen("/description"), &result);
+    result = jushell_commit_context_set_text(
+        context, description, "edge", strlen("edge"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+
+    result = jushell_commit_context_commit(context);
+    CHECK(result != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_RECOVERY_REQUIRED);
+    CHECK(observation.apply_calls == 1);
+    CHECK(observation.apply_recorded_external_effect);
+    CHECK(jushell_commit_context_recovery_required(context));
+    CHECK(jushell_commit_context_pending(context) != NULL);
+    CHECK(strcmp(
+              jushell_pending_commit_phase(
+                  jushell_commit_context_pending(context)),
+              "prepared") == 0);
+    CHECK(jushell_commit_context_is_dirty(context));
+    CHECK(jushell_commit_context_current_revision(context) == 0);
+    CHECK(path_exists(candidate_path));
+    CHECK(path_exists(pending_path));
+    CHECK(!path_exists(current_path));
+    CHECK(!path_exists(revisions_path));
+    jushell_result_destroy(result);
+
+    jushell_commit_context_close(context);
+    result = NULL;
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_recovery_required(context));
+    result = jushell_commit_context_recover(context);
+    CHECK(result != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(observation.recovery_calls == 1);
+    CHECK(observation.recovery_prior_revision == 0);
+    CHECK(observation.recovery_proposed_revision == 1);
+    CHECK(observation.recovery_saw_prior_empty);
+    CHECK(observation.recovery_saw_proposed_value);
+    CHECK(!jushell_commit_context_recovery_required(context));
+    CHECK(jushell_commit_context_pending(context) == NULL);
+    CHECK(!path_exists(pending_path));
+    CHECK(jushell_commit_context_current_revision(context) == 1);
+    CHECK(!jushell_commit_context_is_dirty(context));
+    stored = jushell_tree_get(
+        jushell_commit_context_committed(context), description, &result);
+    CHECK(stored != NULL);
+    if (stored != NULL) {
+        CHECK(strcmp(jushell_value_as_string(stored, NULL), "edge") == 0);
+    }
 
     jushell_path_destroy(description);
     jushell_result_destroy(result);
@@ -2752,6 +2883,7 @@ main(void)
     test_commit_rejects_missing_required_descendant();
     test_commit_rejects_whole_candidate_validation_failure();
     test_apply_failure_keeps_candidate_dirty_and_publishes_nothing();
+    test_ambiguous_apply_reopens_recovery_and_accepts_new();
     test_successful_commit_publishes_revision_and_reopens();
     test_finalize_failure_reopens_recovery_and_accepts_new();
     test_recovery_can_restore_prior_and_reuse_revision_id();

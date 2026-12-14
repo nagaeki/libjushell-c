@@ -24,6 +24,12 @@ typedef jushell_status (*jushell_candidate_validator_fn)(
     const jushell_tree *committed,
     jushell_result *result);
 
+/*
+ * Return OK only after all external effects have completed. Return
+ * JUSHELL_STATUS_RECOVERY_REQUIRED when external effects may have begun but
+ * their outcome is unknown; the Pending Commit remains for Recovery. Any other
+ * non-OK status asserts that no external effects occurred.
+ */
 typedef jushell_status (*jushell_apply_fn)(
     void *context,
     jushell_commit_context *commit,
@@ -2190,6 +2196,13 @@ jushell_commit_run_apply(jushell_commit_context *commit)
         jushell_result_destroy(callback_result);
         return NULL;
     }
+    if (callback_status == JUSHELL_STATUS_RECOVERY_REQUIRED) {
+        jushell_result_fail(
+            callback_result,
+            JUSHELL_STATUS_RECOVERY_REQUIRED,
+            "consumer apply may have external effects");
+        return callback_result;
+    }
     jushell_result_fail(
         callback_result,
         JUSHELL_STATUS_APPLY_FAILED,
@@ -2350,11 +2363,15 @@ jushell_commit_context_commit(jushell_commit_context *commit)
 
     operation_result = jushell_commit_run_apply(commit);
     if (operation_result != NULL) {
-        cleanup_result = jushell_state_store_remove_document(
-            commit->store, "pending.json");
         jushell_tree_destroy(committed_snapshot);
         json_object_put(revision_document_json);
         free(revision_document);
+        if (jushell_result_status(operation_result) ==
+            JUSHELL_STATUS_RECOVERY_REQUIRED) {
+            return operation_result;
+        }
+        cleanup_result = jushell_state_store_remove_document(
+            commit->store, "pending.json");
         if (jushell_result_status(cleanup_result) != JUSHELL_STATUS_OK) {
             jushell_result_destroy(operation_result);
             jushell_result_fail(
