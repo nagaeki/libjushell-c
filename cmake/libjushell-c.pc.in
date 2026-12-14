@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/@jushell_pc_prefix_relative@
+exec_prefix=${prefix}
+libdir=@jushell_pc_libdir@
+includedir=@jushell_pc_includedir@
+
+Name: libjushell-c
+Description: Embeddable hierarchical configuration shell library
+Version: @PROJECT_VERSION@
+Requires.private: json-c
+Libs: -L${libdir} -ljushell
+Cflags: -I${includedir}

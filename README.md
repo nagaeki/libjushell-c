@@ -103,7 +103,11 @@ document behavior.
 
 - A C99 compiler
 - CMake 3.16 or newer
-- `json-c`
+- `json-c` to build the library or a header-only implementation
+- `pkg-config` only when consuming the installed module through pkg-config
+
+Installed declaration-only headers do not require `json-c`, expose `json-c`
+types, or add it to the public link requirements of the shared library.
 
 ## Build and test
 
@@ -116,9 +120,47 @@ cd build && ctest --output-on-failure
 The build directory is ignored by Git. Use a separate directory such as
 `build-asan` or `build-strict` when testing another configuration.
 
+The default build produces `libjushell` as a shared library with ABI major
+version 1. To build the optional static archive from the same implementation
+translation unit:
+
+```sh
+cmake -S . -B build-static -DJUSHELL_BUILD_STATIC=ON
+cmake --build build-static
+```
+
+## Install
+
+Choose an installation prefix when configuring if the package should be
+relocatable from that prefix:
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX=/desired/prefix
+cmake --build build
+ctest --test-dir build --output-on-failure
+cmake --install build
+```
+
+The install tree contains all nine public headers, the versioned shared
+library, the CMake package, and `libjushell-c.pc`. Add
+`-DJUSHELL_BUILD_STATIC=ON` while configuring to include `libjushell.a` and the
+`jushell::jushell_static` CMake target.
+
 ## Use in a CMake project
 
-The repository currently supports source-directory use:
+After installing, resolve the package and link the imported target:
+
+```cmake
+find_package(jushell-c 1 CONFIG REQUIRED)
+target_link_libraries(your_app PRIVATE jushell::jushell)
+```
+
+Static consumers use `jushell::jushell_static`. Its private `json-c` link
+dependency is supplied by the installed CMake package, while code using the
+installed declarations still does not include a `json-c` header.
+
+The repository can also be added directly to another CMake project:
 
 ```cmake
 add_subdirectory(path/to/libjushell-c)
@@ -131,10 +173,54 @@ Then include the public API:
 #include <jushell/jushell.h>
 ```
 
+## Use through pkg-config
+
+The installed `libjushell-c` module points to the shared library by default:
+
+```sh
+cc -std=c99 app.c $(pkg-config --cflags --libs libjushell-c)
+```
+
+For a static link, include private dependency flags with
+`pkg-config --cflags --libs --static libjushell-c`. The ordinary module output
+does not require consumers to discover or link `json-c`.
+
+## Header implementation modes
+
+The installed headers support the same implementation choices as the source
+tree. Define each implementation macro in exactly one translation unit. The
+aggregate mode is:
+
+```c
+#define JUSHELL_IMPLEMENTATION
+#include <jushell/jushell.h>
+```
+
+This requires the private `json-c` headers and library. The complete macro set
+for the normal build is `JUSHELL_RESULT_IMPLEMENTATION`,
+`JUSHELL_SCHEMA_IMPLEMENTATION`, `JUSHELL_TREE_IMPLEMENTATION`,
+`JUSHELL_STATE_IMPLEMENTATION`, `JUSHELL_REVISION_IMPLEMENTATION`,
+`JUSHELL_COMMIT_IMPLEMENTATION`, `JUSHELL_RENDER_IMPLEMENTATION`, and
+`JUSHELL_SHELL_IMPLEMENTATION`.
+
+Selected component implementations must enable their declared dependency
+closure. For example, a tree-only program defines the result, schema, and tree
+implementation macros before including `<jushell/tree.h>`:
+
+```c
+#define JUSHELL_RESULT_IMPLEMENTATION
+#define JUSHELL_SCHEMA_IMPLEMENTATION
+#define JUSHELL_TREE_IMPLEMENTATION
+#include <jushell/tree.h>
+```
+
+The component dependency graph and required implementation closures are listed
+in [`SPEC.md`](SPEC.md). Components that persist or serialize configuration
+need `json-c` when implemented in the consumer translation unit.
+
 The normal library build defines the implementations in
 [`src/jushell_impl.c`](src/jushell_impl.c). Header-only use is also supported by
-defining `JUSHELL_IMPLEMENTATION` in exactly one translation unit before
-including the umbrella header.
+using the modes above without linking `libjushell`.
 
 ## Repository guide
 
