@@ -141,6 +141,10 @@ JUSHELL_PUBLIC size_t
 jushell_commit_context_history_count(
     const jushell_commit_context *commit);
 
+JUSHELL_PUBLIC const jushell_revision_history *
+jushell_commit_context_history(
+    const jushell_commit_context *commit);
+
 JUSHELL_PUBLIC const jushell_history_entry *
 jushell_commit_context_history_entry(
     const jushell_commit_context *commit,
@@ -1835,6 +1839,13 @@ jushell_commit_context_history_count(
     return commit == NULL
                ? 0
                : jushell_revision_history_count(commit->history);
+}
+
+const jushell_revision_history *
+jushell_commit_context_history(
+    const jushell_commit_context *commit)
+{
+    return commit == NULL ? NULL : commit->history;
 }
 
 const jushell_history_entry *

@@ -9,16 +9,17 @@ revision, commit, and recovery workflow around it.
 ## Project status
 
 This is an early-stage implementation. The result, schema, tree, state,
-revision, commit, and render components are available under `<jushell/...>`. The
-Revision component owns persisted Revision envelopes and bounded History. The
-Commit Context owns the durable editable Candidate and publishes successful
-Commits as immutable Revisions and Committed Configuration, with rollback and
-discard. Pending Commits journal each publication phase and block mutation
-until the consumer's Recovery Callback accepts the proposed state or restores
-the prior state. The default renderer produces hierarchy blocks, copyable set
-lines, Revision History, and structured diagnostics as caller-owned strings.
-The interactive shell remains future work described in
-[`SPEC.md`](SPEC.md).
+revision, commit, render, and shell components are available under
+`<jushell/...>`. The Revision component owns persisted Revision envelopes and
+bounded History. The Commit Context owns the durable editable Candidate and
+publishes successful Commits as immutable Revisions and Committed
+Configuration, with rollback and discard. Pending Commits journal each
+publication phase and block mutation until the consumer's Recovery Callback
+accepts the proposed state or restores the prior state. The Shell Engine adds
+host-driven parsing, modes, navigation, durable editing commands, batch
+execution, and an interactive loop around one Commit Context. The default
+renderer produces hierarchy blocks, copyable set lines, Revision History, and
+structured diagnostics as caller-owned strings.
 
 ## Current capabilities
 
@@ -64,6 +65,17 @@ The interactive shell remains future work described in
 - Newest-first Revision History rendering with current-Revision marking and
   compact host metadata summaries.
 - Structured result, path, and warning rendering without process-global streams.
+- Host-I/O-driven Operational and Configuration modes with configurable prompts.
+- V1 tokenization for quoting, escaping, adjacency, Unicode bytes, blank lines,
+  and unsupported pipelines.
+- `configure`, `edit`, `up`, `top`, `show`, `exit`, `set`, `delete`, `commit`,
+  `rollback`, and `discard` dispatch with Core Command precedence.
+- Container-creating navigation and typed Candidate edits persisted through one
+  engine-owned Commit Context.
+- Single-line, stopping batch, and interactive execution without process-global
+  standard streams or terminal mode changes.
+- Custom Operational and Configuration commands plus tree, history, and result
+  renderer overrides.
 
 Rendering results are caller-owned strings released with
 `jushell_render_string_destroy()`.
@@ -80,6 +92,7 @@ headers are:
 | `<jushell/revision.h>` | Revision envelopes, History, retention, checksums, and lookup |
 | `<jushell/commit.h>` | Durable Candidate lifecycle, publication, rollback, discard, and safe mutations |
 | `<jushell/render.h>` | Default Configuration Tree, History, and diagnostic rendering |
+| `<jushell/shell.h>` | Shell Engine, tokenization, modes, host I/O, and command dispatch |
 
 See [`tests/test_schema_tree.c`](tests/test_schema_tree.c) for a representative
 object, map, list, enum, and validator schema, and

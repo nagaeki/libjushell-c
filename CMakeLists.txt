@@ -64,6 +64,10 @@ add_executable(jushell_render_tests tests/test_render.c)
 target_link_libraries(jushell_render_tests PRIVATE jushell::jushell)
 add_test(NAME jushell_render_tests COMMAND jushell_render_tests)
 
+add_executable(jushell_shell_tests tests/test_shell.c)
+target_link_libraries(jushell_shell_tests PRIVATE jushell::jushell)
+add_test(NAME jushell_shell_tests COMMAND jushell_shell_tests)
+
 add_library(
     jushell_commit_header_compile
     OBJECT
@@ -133,6 +137,36 @@ add_library(
 )
 target_include_directories(
     jushell_render_declaration_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+add_executable(
+    jushell_shell_header_compile
+    tests/shell_header_compile.c
+)
+target_include_directories(
+    jushell_shell_header_compile
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(
+    jushell_shell_header_compile
+    PRIVATE
+        json-c::json-c
+)
+add_test(
+    NAME jushell_shell_header_compile
+    COMMAND jushell_shell_header_compile
+)
+
+add_library(
+    jushell_shell_declaration_compile
+    OBJECT
+    tests/shell_declaration_compile.c
+)
+target_include_directories(
+    jushell_shell_declaration_compile
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
