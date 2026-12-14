@@ -44,6 +44,7 @@ The interactive shell remains future work described in
   configuration checksums.
 - Durable `prepared`, `applied`, and `published` Pending Commit phases with
   crash-safe reopening in recovery-required mode.
+- Reopening of Pending Commit documents using the earlier v1 envelope.
 - Ambiguous Apply Callback outcomes preserve the Pending Commit for recovery
   while definite pre-effect failures retain the dirty Candidate for retry.
 - Pending Commit inspection through prior/proposed Revision and configuration

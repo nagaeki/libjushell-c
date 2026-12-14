@@ -869,6 +869,13 @@ All JSON documents contain a top-level `format_version` whose v1 value is `1`.
 Unknown state-format versions are rejected with a stable error and are not
 migrated automatically.
 
+The Pending Commit reader accepts both v1 envelopes emitted during
+implementation: the current `prior_configuration` and
+`proposed_configuration` fields, and the earlier single `configuration` field.
+For the earlier shape, the prior configuration is reconstructed from the
+retained prior Revision; a prior Revision of zero reconstructs the virtual
+empty root.
+
 ### Current and Revision Documents
 
 `current.json` is an atomic copy of the current revision envelope and

@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -184,6 +185,7 @@ struct commit_observation {
     bool apply_saw_unpublished_state;
     bool apply_saw_prepared_pending;
     bool apply_recorded_external_effect;
+    unsigned ambiguous_apply_on_call;
     bool finalize_saw_published_state;
     bool fail_finalize;
     bool recovery_saw_prior_empty;
@@ -288,6 +290,9 @@ ambiguous_apply(
     (void)candidate;
     (void)committed;
     ++observation->apply_calls;
+    if (observation->apply_calls != observation->ambiguous_apply_on_call) {
+        return JUSHELL_STATUS_OK;
+    }
     observation->apply_recorded_external_effect = true;
     jushell_result_fail(
         result,
@@ -880,6 +885,51 @@ read_file(const char *path, size_t *length)
 }
 
 static bool
+rewrite_pending_as_previous_v1(const char *path)
+{
+    size_t length = 0;
+    char *bytes = read_file(path, &length);
+    json_tokener *tokener = NULL;
+    json_object *document = NULL;
+    json_object *proposed_configuration = NULL;
+    const char *serialized;
+    bool rewritten = false;
+
+    if (bytes == NULL) {
+        return false;
+    }
+    tokener = json_tokener_new();
+    if (tokener == NULL) {
+        free(bytes);
+        return false;
+    }
+    document = json_tokener_parse_ex(tokener, bytes, (int)length);
+    free(bytes);
+    if (json_tokener_get_error(tokener) != json_tokener_success ||
+        json_object_get_type(document) != json_type_object ||
+        !json_object_object_get_ex(
+            document,
+            "proposed_configuration",
+            &proposed_configuration)) {
+        goto cleanup;
+    }
+    json_object_object_add(
+        document, "configuration", json_object_get(proposed_configuration));
+    json_object_object_del(document, "proposed_configuration");
+    json_object_object_del(document, "prior_configuration");
+    serialized = json_object_to_json_string_ext(
+        document, JSON_C_TO_STRING_PLAIN);
+    if (serialized != NULL) {
+        rewritten = write_file(path, serialized, strlen(serialized));
+    }
+
+cleanup:
+    json_object_put(document);
+    json_tokener_free(tokener);
+    return rewritten;
+}
+
+static bool
 pending_has_phase(
     const char *state_directory,
     const char *expected_phase)
@@ -1210,6 +1260,7 @@ test_ambiguous_apply_reopens_recovery_and_accepts_new(void)
     jushell_commit_config config;
     struct commit_observation observation = {
         .recovery_decision = JUSHELL_RECOVERY_ACCEPT_NEW,
+        .ambiguous_apply_on_call = 1,
     };
     jushell_commit_context *context;
     jushell_result *result = NULL;
@@ -1289,6 +1340,229 @@ test_ambiguous_apply_reopens_recovery_and_accepts_new(void)
     CHECK(observation.recovery_saw_proposed_value);
     CHECK(!jushell_commit_context_recovery_required(context));
     CHECK(jushell_commit_context_pending(context) == NULL);
+    CHECK(!path_exists(pending_path));
+    CHECK(jushell_commit_context_current_revision(context) == 1);
+    CHECK(!jushell_commit_context_is_dirty(context));
+    stored = jushell_tree_get(
+        jushell_commit_context_committed(context), description, &result);
+    CHECK(stored != NULL);
+    if (stored != NULL) {
+        CHECK(strcmp(jushell_value_as_string(stored, NULL), "edge") == 0);
+    }
+
+    jushell_path_destroy(description);
+    jushell_result_destroy(result);
+    jushell_commit_context_close(context);
+    remove_state_directory(parent, state_directory);
+}
+
+static void
+test_ambiguous_apply_can_restore_prior(void)
+{
+    char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
+    char state_directory[1024];
+    char pending_path[1024];
+    char proposed_revision_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    struct commit_observation observation = {
+        .recovery_decision = JUSHELL_RECOVERY_RESTORE_PRIOR,
+        .ambiguous_apply_on_call = 2,
+    };
+    jushell_commit_context *context;
+    jushell_result *result = NULL;
+    jushell_path *description;
+    const jushell_value *stored;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        pending_path, sizeof(pending_path), "%s/pending.json", state_directory);
+    (void)snprintf(
+        proposed_revision_path,
+        sizeof(proposed_revision_path),
+        "%s/revisions/00000000000000000002.json",
+        state_directory);
+    memset(&config, 0, sizeof(config));
+    config.abi_version = JUSHELL_ABI_VERSION;
+    config.struct_size = sizeof(config);
+    config.state_directory = state_directory;
+    config.schema = &string_root_schema;
+    config.apply = ambiguous_apply;
+    config.apply_context = &observation;
+    config.recovery = recover_commit;
+    config.recovery_context = &observation;
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    description = jushell_path_create(
+        "/description", strlen("/description"), &result);
+    result = jushell_commit_context_set_text(
+        context, description, "before", strlen("before"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+
+    result = jushell_commit_context_commit(context);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_current_revision(context) == 1);
+    jushell_result_destroy(result);
+    result = jushell_commit_context_set_text(
+        context, description, "edge", strlen("edge"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+
+    result = jushell_commit_context_commit(context);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_RECOVERY_REQUIRED);
+    CHECK(observation.apply_calls == 2);
+    CHECK(observation.apply_recorded_external_effect);
+    CHECK(jushell_commit_context_recovery_required(context));
+    CHECK(jushell_commit_context_current_revision(context) == 1);
+    CHECK(jushell_commit_context_is_dirty(context));
+    CHECK(jushell_commit_context_pending(context) != NULL);
+    CHECK(strcmp(
+              jushell_pending_commit_phase(
+                  jushell_commit_context_pending(context)),
+              "prepared") == 0);
+    CHECK(jushell_pending_commit_prior_revision(
+              jushell_commit_context_pending(context)) == 1);
+    CHECK(jushell_pending_commit_proposed_revision(
+              jushell_commit_context_pending(context)) == 2);
+    CHECK(path_exists(pending_path));
+    CHECK(!path_exists(proposed_revision_path));
+    jushell_result_destroy(result);
+
+    jushell_commit_context_close(context);
+    result = NULL;
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_recovery_required(context));
+    result = jushell_commit_context_recover(context);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(observation.recovery_calls == 1);
+    CHECK(observation.recovery_prior_revision == 1);
+    CHECK(observation.recovery_proposed_revision == 2);
+    CHECK(!observation.recovery_saw_prior_empty);
+    CHECK(observation.recovery_saw_proposed_value);
+    CHECK(!jushell_commit_context_recovery_required(context));
+    CHECK(jushell_commit_context_pending(context) == NULL);
+    CHECK(!path_exists(pending_path));
+    CHECK(!path_exists(proposed_revision_path));
+    CHECK(jushell_commit_context_current_revision(context) == 1);
+    CHECK(!jushell_commit_context_is_dirty(context));
+    stored = jushell_tree_get(
+        jushell_commit_context_candidate(context), description, &result);
+    CHECK(stored != NULL);
+    if (stored != NULL) {
+        CHECK(strcmp(jushell_value_as_string(stored, NULL), "before") == 0);
+    }
+    stored = jushell_tree_get(
+        jushell_commit_context_committed(context), description, &result);
+    CHECK(stored != NULL);
+    if (stored != NULL) {
+        CHECK(strcmp(jushell_value_as_string(stored, NULL), "before") == 0);
+    }
+
+    jushell_path_destroy(description);
+    jushell_result_destroy(result);
+    jushell_commit_context_close(context);
+    remove_state_directory(parent, state_directory);
+}
+
+static void
+test_previous_v1_pending_commit_reopens_in_recovery_mode(void)
+{
+    char parent_template[] = "/tmp/jushell-commit-test-XXXXXX";
+    char state_directory[1024];
+    char pending_path[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config config;
+    struct commit_observation observation = {
+        .ambiguous_apply_on_call = 1,
+        .recovery_decision = JUSHELL_RECOVERY_ACCEPT_NEW,
+    };
+    jushell_commit_context *context;
+    jushell_result *result = NULL;
+    jushell_path *description;
+    const jushell_pending_commit *pending;
+    const jushell_value *stored;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    (void)snprintf(
+        state_directory, sizeof(state_directory), "%s/state", parent);
+    (void)snprintf(
+        pending_path, sizeof(pending_path), "%s/pending.json", state_directory);
+    observation.state_directory = state_directory;
+    memset(&config, 0, sizeof(config));
+    config.abi_version = JUSHELL_ABI_VERSION;
+    config.struct_size = sizeof(config);
+    config.state_directory = state_directory;
+    config.schema = &string_root_schema;
+    config.apply = ambiguous_apply;
+    config.apply_context = &observation;
+    config.recovery = recover_commit;
+    config.recovery_context = &observation;
+
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    jushell_result_destroy(result);
+    description = jushell_path_create(
+        "/description", strlen("/description"), &result);
+    result = jushell_commit_context_set_text(
+        context, description, "edge", strlen("edge"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    result = jushell_commit_context_commit(context);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_RECOVERY_REQUIRED);
+    jushell_result_destroy(result);
+    jushell_commit_context_close(context);
+
+    CHECK(rewrite_pending_as_previous_v1(pending_path));
+    result = NULL;
+    context = jushell_commit_context_open(&config, &result);
+    CHECK(context != NULL);
+    if (context == NULL) {
+        fprintf(
+            stderr,
+            "previous v1 pending open failed: %s\n",
+            result == NULL ? "no result" : jushell_result_message(result));
+        jushell_path_destroy(description);
+        jushell_result_destroy(result);
+        remove_state_directory(parent, state_directory);
+        return;
+    }
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(jushell_commit_context_recovery_required(context));
+    pending = jushell_commit_context_pending(context);
+    CHECK(pending != NULL);
+    if (pending != NULL) {
+        CHECK(jushell_pending_commit_prior_revision(pending) == 0);
+        CHECK(jushell_pending_commit_proposed_revision(pending) == 1);
+        CHECK(!jushell_tree_contains(
+            jushell_pending_commit_prior_configuration(pending),
+            description));
+        stored = jushell_tree_get(
+            jushell_pending_commit_proposed_configuration(pending),
+            description,
+            &result);
+        CHECK(stored != NULL);
+        if (stored != NULL) {
+            CHECK(strcmp(jushell_value_as_string(stored, NULL), "edge") == 0);
+        }
+    }
+
+    result = jushell_commit_context_recover(context);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(observation.recovery_calls == 1);
+    CHECK(!jushell_commit_context_recovery_required(context));
     CHECK(!path_exists(pending_path));
     CHECK(jushell_commit_context_current_revision(context) == 1);
     CHECK(!jushell_commit_context_is_dirty(context));
@@ -2884,6 +3158,8 @@ main(void)
     test_commit_rejects_whole_candidate_validation_failure();
     test_apply_failure_keeps_candidate_dirty_and_publishes_nothing();
     test_ambiguous_apply_reopens_recovery_and_accepts_new();
+    test_ambiguous_apply_can_restore_prior();
+    test_previous_v1_pending_commit_reopens_in_recovery_mode();
     test_successful_commit_publishes_revision_and_reopens();
     test_finalize_failure_reopens_recovery_and_accepts_new();
     test_recovery_can_restore_prior_and_reuse_revision_id();

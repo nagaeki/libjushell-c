@@ -951,7 +951,7 @@ jushell_commit_proposed_revision_document(
 
 static jushell_pending_commit *
 jushell_commit_pending_from_json(
-    const jushell_node_desc *schema,
+    jushell_commit_context *commit,
     json_object *document,
     jushell_result **result)
 {
@@ -961,6 +961,7 @@ jushell_commit_pending_from_json(
     json_object *proposed = NULL;
     json_object *prior_configuration_json = NULL;
     json_object *proposed_configuration_json = NULL;
+    json_object *legacy_configuration_json = NULL;
     json_object *checksum = NULL;
     const char *phase_text;
     size_t phase_length;
@@ -978,15 +979,29 @@ jushell_commit_pending_from_json(
             document, "prior_revision", &prior_revision_json) ||
         !json_object_object_get_ex(
             document, "proposed_revision", &proposed) ||
-        !jushell_commit_json_has_type(proposed, json_type_object) ||
-        !json_object_object_get_ex(
-            document,
-            "prior_configuration",
-            &prior_configuration_json) ||
-        !json_object_object_get_ex(
-            document,
-            "proposed_configuration",
-            &proposed_configuration_json)) {
+        !jushell_commit_json_has_type(proposed, json_type_object)) {
+        if (result != NULL) {
+            *result = jushell_commit_error(
+                JUSHELL_STATUS_STATE_CORRUPT,
+                "pending commit document is malformed");
+        }
+        return NULL;
+    }
+    (void)json_object_object_get_ex(
+        document, "prior_configuration", &prior_configuration_json);
+    (void)json_object_object_get_ex(
+        document, "proposed_configuration", &proposed_configuration_json);
+    (void)json_object_object_get_ex(
+        document, "configuration", &legacy_configuration_json);
+    if (prior_configuration_json != NULL &&
+        proposed_configuration_json != NULL &&
+        legacy_configuration_json == NULL) {
+        /* Current pending-commit envelope. */
+    } else if (prior_configuration_json == NULL &&
+               proposed_configuration_json == NULL &&
+               legacy_configuration_json != NULL) {
+        proposed_configuration_json = legacy_configuration_json;
+    } else {
         if (result != NULL) {
             *result = jushell_commit_error(
                 JUSHELL_STATUS_STATE_CORRUPT,
@@ -1068,10 +1083,26 @@ jushell_commit_pending_from_json(
     pending->phase[phase_length] = '\0';
     pending->prior_revision = prior_revision;
     pending->proposed_revision = proposed_revision;
-    pending->prior_configuration = jushell_commit_tree_from_json(
-        schema, prior_configuration_json, result);
+    if (prior_configuration_json != NULL) {
+        pending->prior_configuration = jushell_commit_tree_from_json(
+            commit->schema, prior_configuration_json, result);
+    } else if (prior_revision == commit->current_revision) {
+        pending->prior_configuration =
+            jushell_tree_copy(commit->committed, result);
+    } else if (prior_revision == 0) {
+        pending->prior_configuration =
+            jushell_tree_create(commit->schema, result);
+    } else {
+        pending->prior_configuration = jushell_revision_load(
+            commit->store,
+            commit->schema,
+            commit->committed,
+            commit->current_revision,
+            prior_revision,
+            result);
+    }
     pending->proposed_configuration = jushell_commit_tree_from_json(
-        schema, proposed_configuration_json, result);
+        commit->schema, proposed_configuration_json, result);
     pending->proposed_revision_document =
         jushell_commit_proposed_revision_document(
             proposed,
@@ -1136,8 +1167,7 @@ jushell_commit_load_pending(
     if (parsed == NULL) {
         return false;
     }
-    pending = jushell_commit_pending_from_json(
-        commit->schema, parsed, result);
+    pending = jushell_commit_pending_from_json(commit, parsed, result);
     json_object_put(parsed);
     if (pending == NULL) {
         return false;
