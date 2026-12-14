@@ -13,10 +13,12 @@ revision, commit, and render components are available under `<jushell/...>`. The
 Revision component owns persisted Revision envelopes and bounded History. The
 Commit Context owns the durable editable Candidate and publishes successful
 Commits as immutable Revisions and Committed Configuration, with rollback and
-discard. The default renderer produces hierarchy blocks, copyable set lines,
-Revision History, and structured diagnostics as caller-owned strings.
-Pending-commit recovery and the interactive shell remain
-future work described in [`SPEC.md`](SPEC.md).
+discard. Pending Commits journal each publication phase and block mutation
+until the consumer's Recovery Callback accepts the proposed state or restores
+the prior state. The default renderer produces hierarchy blocks, copyable set
+lines, Revision History, and structured diagnostics as caller-owned strings.
+The interactive shell remains future work described in
+[`SPEC.md`](SPEC.md).
 
 ## Current capabilities
 
@@ -40,6 +42,13 @@ future work described in [`SPEC.md`](SPEC.md).
   Configuration snapshots.
 - Monotonic Revision publication with parent metadata and canonical
   configuration checksums.
+- Durable `prepared`, `applied`, and `published` Pending Commit phases with
+  crash-safe reopening in recovery-required mode.
+- Pending Commit inspection through prior/proposed Revision and configuration
+  accessors, plus consumer-directed accept-new and restore-prior recovery.
+- Recovery guards across mutation, commit, rollback, discard, and
+  container-creating edits; missing or failing Recovery Callbacks preserve the
+  block and return `JUSHELL_STATUS_RECOVERY_REQUIRED`.
 - Newest-first Revision History with host metadata, current-Revision marking,
   bounded retention, and cleanup warnings that do not reverse successful
   Commits.
