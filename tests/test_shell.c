@@ -415,6 +415,75 @@ static char *render_result_marker(void *context,
     return rendered;
 }
 
+struct result_render_observation {
+    unsigned calls;
+    jushell_status status;
+    char path[128];
+    char warning[128];
+};
+
+static char *render_observed_result(void *context,
+                                    const jushell_result *structured_result,
+                                    size_t *length,
+                                    jushell_result **result) {
+    struct result_render_observation *observation = context;
+    const char *path = jushell_result_path(structured_result);
+    const char *warning = jushell_result_warning(structured_result, 0);
+    char *rendered = malloc(3);
+
+    (void)result;
+    observation->calls++;
+    observation->status = jushell_result_status(structured_result);
+    if (path != NULL) {
+        (void)snprintf(observation->path, sizeof(observation->path), "%s",
+                       path);
+    }
+    if (warning != NULL) {
+        (void)snprintf(observation->warning, sizeof(observation->warning),
+                       "%s", warning);
+    }
+    if (rendered != NULL) {
+        memcpy(rendered, "W\n", 2);
+        rendered[2] = '\0';
+    }
+    *length = 2;
+    return rendered;
+}
+
+static jushell_status report_custom_warning(void *context,
+                                            jushell_engine *engine,
+                                            int argc,
+                                            const char *const *argv,
+                                            jushell_result *result) {
+    unsigned *calls = context;
+
+    (void)engine;
+    (void)argv;
+    ++*calls;
+    CHECK(argc == 0);
+    CHECK(jushell_result_add_warning(result, "extension warning"));
+    CHECK(jushell_result_set_path(result, "/diagnostics"));
+    return JUSHELL_STATUS_OK;
+}
+
+static jushell_status reject_custom_command(void *context,
+                                            jushell_engine *engine,
+                                            int argc,
+                                            const char *const *argv,
+                                            jushell_result *result) {
+    unsigned *calls = context;
+
+    (void)engine;
+    ++*calls;
+    CHECK(argc == 1);
+    CHECK(strcmp(argv[0], "request") == 0);
+    jushell_result_fail(result, JUSHELL_STATUS_INVALID_VALUE,
+                        "extension rejected request");
+    CHECK(jushell_result_set_path(result, "/extension/request"));
+    CHECK(jushell_result_add_warning(result, "request was not applied"));
+    return JUSHELL_STATUS_INVALID_VALUE;
+}
+
 struct input_observation {
     const char *const *lines;
     size_t count;
@@ -584,6 +653,50 @@ static jushell_status record_tokens(void *context, jushell_engine *engine,
     return JUSHELL_STATUS_OK;
 }
 
+static jushell_status propagate_result(jushell_result *target,
+                                       const jushell_result *source) {
+    jushell_status status = jushell_result_status(source);
+
+    jushell_result_fail(target, status, jushell_result_message(source));
+    CHECK(jushell_result_set_path(target, jushell_result_path(source)));
+    for (size_t i = 0; i < jushell_result_warning_count(source); ++i) {
+        CHECK(jushell_result_add_warning(
+            target, jushell_result_warning(source, i)));
+    }
+    return status;
+}
+
+static jushell_status set_mtu_from_custom_command(
+    void *context, jushell_engine *engine, int argc,
+    const char *const *argv, jushell_result *result) {
+    unsigned *calls = context;
+    jushell_path *path = NULL;
+    jushell_result *path_result = NULL;
+    jushell_result *mutation;
+    jushell_status status;
+
+    ++*calls;
+    if (argc != 1) {
+        jushell_result_fail(result, JUSHELL_STATUS_INVALID_COMMAND,
+                            "set-mtu requires one value");
+        return JUSHELL_STATUS_INVALID_COMMAND;
+    }
+    path = jushell_path_create("/interfaces/wan/mtu",
+                               strlen("/interfaces/wan/mtu"), &path_result);
+    if (path == NULL) {
+        status = propagate_result(result, path_result);
+        jushell_result_destroy(path_result);
+        return status;
+    }
+    jushell_result_destroy(path_result);
+    mutation = jushell_commit_context_set_text(
+        jushell_engine_commit_context(engine), path, argv[0], strlen(argv[0]));
+    status = propagate_result(result, mutation);
+    jushell_result_destroy(mutation);
+    jushell_path_destroy(path);
+    return status;
+}
+
 static void test_line_tokenization_handles_quotes_escapes_and_adjacency(void) {
     static const char *const token_path[] = {"tokens"};
     static const char *const shadow_show_path[] = {"show"};
@@ -676,6 +789,299 @@ static void test_line_tokenization_handles_quotes_escapes_and_adjacency(void) {
     CHECK(engine == NULL);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
     jushell_result_destroy(result);
+    remove_state_directory(state_directory);
+    (void)rmdir(parent);
+}
+
+static void
+test_custom_commands_are_mode_specific_and_core_names_are_reserved(void) {
+    static const char *const nested_path[] = {"nested", "command"};
+    static const char *const show_path[] = {"show"};
+    static const char *const commit_path[] = {"commit"};
+    static const jushell_custom_command_desc command_template = {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_custom_command_desc),
+        nested_path,
+        2,
+        "record nested arguments",
+        record_tokens,
+        NULL,
+    };
+    static const jushell_custom_command_desc show_template = {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_custom_command_desc),
+        show_path,
+        1,
+        "must not override show",
+        record_tokens,
+        NULL,
+    };
+    static const jushell_custom_command_desc commit_template = {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_custom_command_desc),
+        commit_path,
+        1,
+        "must not override commit",
+        record_tokens,
+        NULL,
+    };
+    char parent_template[] = "/tmp/jushell-shell-test-XXXXXX";
+    char state_directory[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config commit_config;
+    jushell_engine_config engine_config;
+    jushell_custom_command_desc operational_commands[2];
+    jushell_custom_command_desc configuration_commands[2];
+    struct token_observation operational;
+    struct token_observation configuration;
+    jushell_engine *engine;
+    jushell_result *result = NULL;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    memset(&operational, 0, sizeof(operational));
+    memset(&configuration, 0, sizeof(configuration));
+    operational_commands[0] = command_template;
+    operational_commands[0].context = &operational;
+    operational_commands[1] = show_template;
+    operational_commands[1].context = &operational;
+    configuration_commands[0] = command_template;
+    configuration_commands[0].context = &configuration;
+    configuration_commands[1] = commit_template;
+    configuration_commands[1].context = &configuration;
+    (void)snprintf(state_directory, sizeof(state_directory), "%s/state",
+                   parent);
+    memset(&commit_config, 0, sizeof(commit_config));
+    commit_config.abi_version = JUSHELL_ABI_VERSION;
+    commit_config.struct_size = sizeof(commit_config);
+    commit_config.state_directory = state_directory;
+    commit_config.schema = &empty_root_schema;
+    memset(&engine_config, 0, sizeof(engine_config));
+    engine_config.abi_version = JUSHELL_ABI_VERSION;
+    engine_config.struct_size = sizeof(engine_config);
+    engine_config.commit = &commit_config;
+    engine_config.read_line = read_no_lines;
+    engine_config.write = write_to_buffer;
+    engine_config.operational_commands = operational_commands;
+    engine_config.operational_command_count = 2;
+    engine_config.configuration_commands = configuration_commands;
+    engine_config.configuration_command_count = 2;
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(
+        engine, "nested command alpha \"two words\" ''",
+        strlen("nested command alpha \"two words\" ''"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(operational.calls == 1);
+    CHECK(configuration.calls == 0);
+    CHECK(operational.argc == 3);
+    CHECK(strcmp(operational.argv[0], "alpha") == 0);
+    CHECK(strcmp(operational.argv[1], "two words") == 0);
+    CHECK(strcmp(operational.argv[2], "") == 0);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(
+        engine, "nested commander alpha", strlen("nested commander alpha"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_COMMAND);
+    CHECK(operational.calls == 1);
+    CHECK(configuration.calls == 0);
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(engine, "show", strlen("show"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(operational.calls == 1);
+    jushell_result_destroy(result);
+    result =
+        jushell_engine_execute_line(engine, "configure", strlen("configure"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(
+        engine, "nested command beta", strlen("nested command beta"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(operational.calls == 1);
+    CHECK(configuration.calls == 1);
+    CHECK(configuration.argc == 1);
+    CHECK(strcmp(configuration.argv[0], "beta") == 0);
+    jushell_result_destroy(result);
+    result = jushell_engine_execute_line(engine, "commit", strlen("commit"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_NO_CHANGES);
+    CHECK(configuration.calls == 1);
+    jushell_result_destroy(result);
+
+    jushell_engine_close(engine);
+    remove_state_directory(state_directory);
+    (void)rmdir(parent);
+}
+
+static void test_custom_command_safe_mutations_persist_and_validate(void) {
+    static const char *const set_mtu_path[] = {"extension", "set-mtu"};
+    static const jushell_custom_command_desc set_mtu_command_template = {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_custom_command_desc),
+        set_mtu_path,
+        2,
+        "set the wan MTU through the safe mutation API",
+        set_mtu_from_custom_command,
+        NULL,
+    };
+    char parent_template[] = "/tmp/jushell-shell-test-XXXXXX";
+    char state_directory[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config commit_config;
+    jushell_engine_config engine_config;
+    jushell_custom_command_desc set_mtu_command;
+    unsigned callback_calls = 0;
+    jushell_engine *engine;
+    jushell_result *result = NULL;
+    jushell_path *mtu_path;
+    const jushell_value *value;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    set_mtu_command = set_mtu_command_template;
+    set_mtu_command.context = &callback_calls;
+    (void)snprintf(state_directory, sizeof(state_directory), "%s/state",
+                   parent);
+    memset(&commit_config, 0, sizeof(commit_config));
+    commit_config.abi_version = JUSHELL_ABI_VERSION;
+    commit_config.struct_size = sizeof(commit_config);
+    commit_config.state_directory = state_directory;
+    commit_config.schema = &shell_root_schema;
+    memset(&engine_config, 0, sizeof(engine_config));
+    engine_config.abi_version = JUSHELL_ABI_VERSION;
+    engine_config.struct_size = sizeof(engine_config);
+    engine_config.commit = &commit_config;
+    engine_config.read_line = read_no_lines;
+    engine_config.write = write_to_buffer;
+    engine_config.configuration_commands = &set_mtu_command;
+    engine_config.configuration_command_count = 1;
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    jushell_result_destroy(result);
+    result =
+        jushell_engine_execute_line(engine, "configure", strlen("configure"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(
+        engine, "extension set-mtu 1500", strlen("extension set-mtu 1500"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(callback_calls == 1);
+    CHECK(jushell_commit_context_is_dirty(
+        jushell_engine_commit_context(engine)));
+    mtu_path = jushell_path_create(
+        "/interfaces/wan/mtu", strlen("/interfaces/wan/mtu"), &result);
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(jushell_engine_commit_context(engine)),
+        mtu_path, &result);
+    CHECK(value != NULL && jushell_value_as_uint64(value) == 1500);
+    jushell_path_destroy(mtu_path);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(
+        engine, "extension set-mtu nope", strlen("extension set-mtu nope"));
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
+    CHECK(jushell_result_path(result) != NULL &&
+          strcmp(jushell_result_path(result), "/interfaces/wan/mtu") == 0);
+    CHECK(callback_calls == 2);
+    mtu_path = jushell_path_create(
+        "/interfaces/wan/mtu", strlen("/interfaces/wan/mtu"), &result);
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(jushell_engine_commit_context(engine)),
+        mtu_path, &result);
+    CHECK(value != NULL && jushell_value_as_uint64(value) == 1500);
+    jushell_path_destroy(mtu_path);
+    jushell_result_destroy(result);
+
+    jushell_engine_close(engine);
+    result = NULL;
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    jushell_result_destroy(result);
+    CHECK(jushell_commit_context_is_dirty(
+        jushell_engine_commit_context(engine)));
+    mtu_path = jushell_path_create(
+        "/interfaces/wan/mtu", strlen("/interfaces/wan/mtu"), &result);
+    value = jushell_tree_get(
+        jushell_commit_context_candidate(jushell_engine_commit_context(engine)),
+        mtu_path, &result);
+    CHECK(value != NULL && jushell_value_as_uint64(value) == 1500);
+
+    jushell_path_destroy(mtu_path);
+    jushell_result_destroy(result);
+    jushell_engine_close(engine);
+    remove_state_directory(state_directory);
+    (void)rmdir(parent);
+}
+
+static void test_custom_command_failure_uses_structured_result(void) {
+    static const char *const reject_path[] = {"extension", "reject"};
+    static const jushell_custom_command_desc reject_command_template = {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_custom_command_desc),
+        reject_path,
+        2,
+        "reject a custom operation",
+        reject_custom_command,
+        NULL,
+    };
+    char parent_template[] = "/tmp/jushell-shell-test-XXXXXX";
+    char state_directory[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config commit_config;
+    jushell_engine_config engine_config;
+    jushell_custom_command_desc reject_command;
+    unsigned callback_calls = 0;
+    jushell_engine *engine;
+    jushell_result *result = NULL;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    reject_command = reject_command_template;
+    reject_command.context = &callback_calls;
+    (void)snprintf(state_directory, sizeof(state_directory), "%s/state",
+                   parent);
+    memset(&commit_config, 0, sizeof(commit_config));
+    commit_config.abi_version = JUSHELL_ABI_VERSION;
+    commit_config.struct_size = sizeof(commit_config);
+    commit_config.state_directory = state_directory;
+    commit_config.schema = &empty_root_schema;
+    memset(&engine_config, 0, sizeof(engine_config));
+    engine_config.abi_version = JUSHELL_ABI_VERSION;
+    engine_config.struct_size = sizeof(engine_config);
+    engine_config.commit = &commit_config;
+    engine_config.read_line = read_no_lines;
+    engine_config.write = write_to_buffer;
+    engine_config.operational_commands = &reject_command;
+    engine_config.operational_command_count = 1;
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_execute_line(
+        engine, "extension reject request",
+        strlen("extension reject request"));
+    CHECK(callback_calls == 1);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_INVALID_VALUE);
+    CHECK(jushell_result_message(result) != NULL &&
+          strcmp(jushell_result_message(result),
+                 "extension rejected request") == 0);
+    CHECK(jushell_result_path(result) != NULL &&
+          strcmp(jushell_result_path(result), "/extension/request") == 0);
+    CHECK(jushell_result_warning_count(result) == 1);
+    CHECK(jushell_result_warning(result, 0) != NULL &&
+          strcmp(jushell_result_warning(result, 0),
+                 "request was not applied") == 0);
+
+    jushell_result_destroy(result);
+    jushell_engine_close(engine);
     remove_state_directory(state_directory);
     (void)rmdir(parent);
 }
@@ -1133,6 +1539,81 @@ static void test_engine_uses_configured_renderer_overrides(void) {
     result = jushell_engine_run(engine);
     CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
     CHECK(strcmp(output.bytes, "# E\n# ") == 0);
+
+    jushell_result_destroy(result);
+    jushell_engine_close(engine);
+    remove_state_directory(state_directory);
+    (void)rmdir(parent);
+}
+
+static void
+test_run_renders_successful_custom_warnings_through_result_renderer(void) {
+    static const char *const diagnostic_path[] = {"diagnose"};
+    static const char *const lines[] = {"diagnose"};
+    static const jushell_custom_command_desc diagnostic_command_template = {
+        JUSHELL_ABI_VERSION,
+        sizeof(jushell_custom_command_desc),
+        diagnostic_path,
+        1,
+        "report an extension warning",
+        report_custom_warning,
+        NULL,
+    };
+    char parent_template[] = "/tmp/jushell-shell-test-XXXXXX";
+    char state_directory[1024];
+    char *parent = mkdtemp(parent_template);
+    jushell_commit_config commit_config;
+    jushell_engine_config engine_config;
+    jushell_custom_command_desc diagnostic_command;
+    struct input_observation input;
+    struct output_observation output;
+    struct result_render_observation rendered_result;
+    unsigned callback_calls = 0;
+    jushell_engine *engine;
+    jushell_result *result = NULL;
+
+    CHECK(parent != NULL);
+    if (parent == NULL) {
+        return;
+    }
+    memset(&input, 0, sizeof(input));
+    input.lines = lines;
+    input.count = sizeof(lines) / sizeof(lines[0]);
+    memset(&output, 0, sizeof(output));
+    memset(&rendered_result, 0, sizeof(rendered_result));
+    diagnostic_command = diagnostic_command_template;
+    diagnostic_command.context = &callback_calls;
+    (void)snprintf(state_directory, sizeof(state_directory), "%s/state",
+                   parent);
+    memset(&commit_config, 0, sizeof(commit_config));
+    commit_config.abi_version = JUSHELL_ABI_VERSION;
+    commit_config.struct_size = sizeof(commit_config);
+    commit_config.state_directory = state_directory;
+    commit_config.schema = &empty_root_schema;
+    memset(&engine_config, 0, sizeof(engine_config));
+    engine_config.abi_version = JUSHELL_ABI_VERSION;
+    engine_config.struct_size = sizeof(engine_config);
+    engine_config.commit = &commit_config;
+    engine_config.read_line = read_scripted_line;
+    engine_config.read_context = &input;
+    engine_config.write = write_to_observation;
+    engine_config.write_context = &output;
+    engine_config.operational_commands = &diagnostic_command;
+    engine_config.operational_command_count = 1;
+    engine_config.result_renderer = render_observed_result;
+    engine_config.result_renderer_context = &rendered_result;
+    engine = jushell_engine_open(&engine_config, &result);
+    CHECK(engine != NULL);
+    jushell_result_destroy(result);
+
+    result = jushell_engine_run(engine);
+    CHECK(jushell_result_status(result) == JUSHELL_STATUS_OK);
+    CHECK(callback_calls == 1);
+    CHECK(rendered_result.calls == 1);
+    CHECK(rendered_result.status == JUSHELL_STATUS_OK);
+    CHECK(strcmp(rendered_result.path, "/diagnostics") == 0);
+    CHECK(strcmp(rendered_result.warning, "extension warning") == 0);
+    CHECK(strcmp(output.bytes, "> W\n> ") == 0);
 
     jushell_result_destroy(result);
     jushell_engine_close(engine);
@@ -1667,11 +2148,15 @@ static void test_shell_commit_and_revision_workflow_reopens(void) {
 int main(void) {
     test_engine_open_validates_config_and_starts_operational();
     test_line_tokenization_handles_quotes_escapes_and_adjacency();
+    test_custom_commands_are_mode_specific_and_core_names_are_reserved();
+    test_custom_command_safe_mutations_persist_and_validate();
+    test_custom_command_failure_uses_structured_result();
     test_line_parser_rejects_malformed_or_unsupported_syntax();
     test_configure_edit_up_and_top_preserve_working_path_rules();
     test_set_and_delete_persist_candidate_mutations();
     test_show_uses_mode_tree_and_host_output();
     test_engine_uses_configured_renderer_overrides();
+    test_run_renders_successful_custom_warnings_through_result_renderer();
     test_batch_stops_at_first_failure_and_keeps_prior_edits();
     test_run_uses_host_lines_and_output_with_mode_prompts();
     test_commit_history_rollback_and_discard_use_commit_context();

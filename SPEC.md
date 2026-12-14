@@ -544,6 +544,8 @@ jushell_result *jushell_engine_run(jushell_engine *engine);
 `jushell_engine_run` performs the host-I/O-driven interactive loop.
 `jushell_engine_execute_line` supports custom frontends and tests.
 `jushell_engine_execute_batch` executes supplied logical lines in order.
+The interactive loop renders warnings attached to successful results through
+the configured result renderer and host output callback.
 
 The result API exposes status, message, path, warnings, structured operation
 data, and a commit-recovery indication. The default renderer converts supported

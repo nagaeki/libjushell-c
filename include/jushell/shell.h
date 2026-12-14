@@ -125,8 +125,9 @@ jushell_engine_execute_batch(jushell_engine *engine, const char *const *lines,
 
 /*
  * run() obtains logical lines from the configured host callback and writes
- * prompts, command output, and formatted failures through the host output
- * callback. It never uses process-global standard streams.
+ * prompts, command output, formatted failures, and warnings attached to
+ * successful results through the host output callback. It never uses
+ * process-global standard streams.
  */
 JUSHELL_PUBLIC jushell_result *jushell_engine_run(jushell_engine *engine);
 
@@ -1076,6 +1077,7 @@ jushell_result *jushell_engine_run(jushell_engine *engine) {
         size_t line_length = 0;
         jushell_io_status io_status;
         jushell_result *result;
+        jushell_status operation_status;
 
         if (prompt == NULL) {
             prompt = engine->mode == JUSHELL_MODE_CONFIGURATION ? "# " : "> ";
@@ -1095,8 +1097,10 @@ jushell_result *jushell_engine_run(jushell_engine *engine) {
                                          "host input callback failed");
         }
         result = jushell_engine_execute_line(engine, line, line_length);
-        if (jushell_result_status(result) != JUSHELL_STATUS_OK &&
-            jushell_result_status(result) != JUSHELL_STATUS_NO_CHANGES) {
+        operation_status = jushell_result_status(result);
+        if ((operation_status != JUSHELL_STATUS_OK &&
+             operation_status != JUSHELL_STATUS_NO_CHANGES) ||
+            jushell_result_warning_count(result) != 0) {
             char *rendered;
             size_t rendered_length = 0;
             jushell_result *render_result = NULL;
