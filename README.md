@@ -8,18 +8,19 @@ revision, commit, and recovery workflow around it.
 
 ## Project status
 
-This is an early-stage implementation. The result, schema, tree, state,
-revision, commit, render, and shell components are available under
-`<jushell/...>`. The Revision component owns persisted Revision envelopes and
-bounded History. The Commit Context owns the durable editable Candidate and
-publishes successful Commits as immutable Revisions and Committed
-Configuration, with rollback and discard. Pending Commits journal each
-publication phase and block mutation until the consumer's Recovery Callback
-accepts the proposed state or restores the prior state. The Shell Engine adds
-host-driven parsing, modes, navigation, durable editing, commit, history,
-rollback, discard, recovery, and reopen workflows around one Commit Context.
-The default renderer produces hierarchy blocks, copyable set lines, Revision
-History, and structured diagnostics as caller-owned strings.
+This is an early-stage implementation targeting `0.1.0` as its first release,
+following Semantic Versioning. The result, schema, tree, state, revision,
+commit, render, and shell components are available under `<jushell/...>`. The
+Revision component owns persisted Revision envelopes and bounded History. The
+Commit Context owns the durable editable Candidate and publishes successful
+Commits as immutable Revisions and Committed Configuration, with rollback and
+discard. Pending Commits journal each publication phase and block mutation
+until the consumer's Recovery Callback accepts the proposed state or restores
+the prior state. The Shell Engine adds host-driven parsing, modes, navigation,
+durable editing, commit, history, rollback, discard, recovery, and reopen
+workflows around one Commit Context. The default renderer produces hierarchy
+blocks, copyable set lines, Revision History, and structured diagnostics as
+caller-owned strings.
 
 ## Current capabilities
 
@@ -152,7 +153,7 @@ library, the CMake package, and `libjushell-c.pc`. Add
 After installing, resolve the package and link the imported target:
 
 ```cmake
-find_package(jushell-c 1 CONFIG REQUIRED)
+find_package(jushell-c 0.1.0 CONFIG REQUIRED)
 target_link_libraries(your_app PRIVATE jushell::jushell)
 ```
 

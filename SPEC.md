@@ -81,6 +81,10 @@ base name `jushell`:
 - CMake package: `jushell-c`;
 - CMake imported target: `jushell::jushell`.
 
+The first target release version is `0.1.0`, following Semantic Versioning.
+The package release version is independent of the public ABI version and the
+persisted JSON format version.
+
 The public ABI version starts at 1. Installed component APIs, not only the shell
 engine API, are part of that stable ABI. Versioned descriptor structures and
 opaque handles are used to permit compatible growth without exposing internal

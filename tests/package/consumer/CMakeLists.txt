@@ -6,7 +6,7 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-find_package(jushell-c 1 CONFIG REQUIRED)
+find_package(jushell-c 0.1.0 CONFIG REQUIRED)
 
 set(JUSHELL_CONSUMER_TARGET "jushell::jushell" CACHE STRING
     "Installed libjushell target to exercise")
